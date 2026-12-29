@@ -1,0 +1,1565 @@
+namespace pulserate.bench
+
+pub struct RunResult {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    prompt_per_second: f64,
+    predicted_per_second: f64,
+    cache_n: u64,
+    content_events: u64,
+    ttft_ms: f64,
+    total_ms: f64,
+    decode_wall_tok_s: f64,
+    has_timings: bool
+}
+
+
+
+@derive(std.Json)
+pub struct HistoryEntry {
+    timestamp: str,
+    timestamp_unix: u64,
+    tz_offset_sec: i64,
+    base_url: str,
+    server: str,
+    server_version: str,
+    model_id: str,
+    model_path: str,
+    quant: str,
+    mode: str,
+    kind: str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    runs_requested: u64,
+    sampled: u64,
+    cancelled: bool,
+    median_predicted_tok_s: f64,
+    median_prompt_tok_s: f64,
+    median_ttft_ms: f64,
+    median_decode_wall_tok_s: f64
+}
+
+pub struct ModelChoice {
+    id: str,
+    loaded: bool
+}
+
+pub struct ServerInfo {
+    kind: str,
+    router: bool,
+    service: str,
+    version: str,
+    model_id: str,
+    model_path: str,
+    quant: str
+}
+
+pub enum Control {
+    Detect { base: str },
+    Ping { base: str },
+    Warmup { base: str, use_native: bool, demo: bool, model_override: str },
+    Start { base: str, runs: u64, max_tokens: u64, started_at: str, started_unix: u64, started_tz: i64, use_native: bool, sweep: bool, demo: bool, model_override: str },
+    Cancel
+}
+
+pub enum BenchEvent {
+    Detected { service: str, model: str, server_version: str, model_path: str, quant: str },
+    DetectFailed,
+    Progress { run_idx: u64, events: u64, ttft_ms: f64, live_tok_s: f64 },
+    RunDone { result: RunResult },
+    RunFailed { run_idx: u64 },
+    Summary { entry: HistoryEntry },
+    ModelsList { models: Vec<ModelChoice> },
+    Cancelled,
+    FailedAll,
+    PingResult { base: str, ok: bool },
+    WarmupReady { ok: bool }
+}
+
+pub fn flag_get(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(flag, { a => a.load(std.sync.Ordering.Relaxed) })
+}
+
+pub fn flag_set(flag: std.sync.Shared<std.sync.Atomic<u64>>, v: u64) {
+    let _r = std.sync.Shared.with(flag, { a => a.store(v, std.sync.Ordering.Relaxed) })
+}
+
+fn field_f64(c: std.json.Cursor, key: str) -> f64 fails { std.json.Bad } {
+    let o = c.opt_f64(key)?
+    match o {
+        .Some(v) => v
+        .None => 0.0
+    }
+}
+
+fn field_u64(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    let o = c.opt_u64(key)?
+    match o {
+        .Some(v) => v
+        .None => 0
+    }
+}
+
+fn median(mut xs: Vec<f64>) -> f64 {
+    let n = xs.len()
+    if n == 0 {
+        return 0.0
+    }
+    let i: u64 = 0
+    while i < n {
+        let j: u64 = 0
+        while j + 1 < n - i {
+            let a = xs.get_cloned(j) ?? 0.0
+            let b = xs.get_cloned(j + 1) ?? 0.0
+            if a > b {
+                let _o1 = xs.replace(j, b) ?? a
+                let _o2 = xs.replace(j + 1, a) ?? b
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if n % 2 == 1 {
+        xs.get_cloned(n / 2) ?? 0.0
+    } else {
+        ((xs.get_cloned(n / 2 - 1) ?? 0.0) + (xs.get_cloned(n / 2) ?? 0.0)) / 2.0
+    }
+}
+
+test "median of odd and even counts" {
+    let a: Vec<f64> = [3.0, 1.0, 2.0]
+    assert median(mut a) == 2.0
+    let b: Vec<f64> = [4.0, 1.0, 3.0, 2.0]
+    assert median(mut b) == 2.5
+    let e: Vec<f64> = []
+    assert median(mut e) == 0.0
+}
+
+
+fn delta_str(c: std.json.Cursor, key: str) -> str {
+    let choices = try { c.opt_field("choices")? } catch { std.json.Bad { .. } => .None }
+    if choices is .Some(ch) {
+        let delta = try { ch.index(0)?.opt_field("delta")? } catch { std.json.Bad { .. } => .None }
+        if delta is .Some(dc) {
+            let v = try { dc.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+            return (v ?? "").clone()
+        }
+    }
+    ""
+}
+
+fn basename_of(pth: str) -> str {
+    let parts = pth.split("\\")
+    let last1 = parts.get_cloned(parts.len() - 1) ?? pth
+    let parts2 = last1.split("/")
+    parts2.get_cloned(parts2.len() - 1) ?? last1
+}
+
+
+fn is_digit_b(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn quant_segment(seg: str) -> bool {
+    if seg.starts_with("IQ") && seg.len() > 2 && is_digit_b(seg.byte(2)) {
+        return true
+    }
+    if seg.starts_with("NVFP") && seg.len() > 4 && is_digit_b(seg.byte(4)) {
+        return true
+    }
+    if seg.starts_with("FP") && seg.len() > 2 && is_digit_b(seg.byte(2)) {
+        return true
+    }
+    if seg.starts_with("Q") && seg.len() > 1 && is_digit_b(seg.byte(1)) {
+        return true
+    }
+    false
+}
+
+pub fn quant_of(pth: str) -> str {
+    let base = basename_of(pth)
+    let known: Vec<str> = ["NVFP4", "NVFP8", "IQ3_XXS", "IQ4_XS", "IQ3_M", "Q4_K_M", "Q4_K_S", "Q5_K_M", "Q6_K", "Q3_K_M", "Q2_K", "Q8_0", "Q4_0", "FP16", "BF16", "FP8"]
+    for k in known {
+        if base.contains(k) {
+            return k.clone()
+        }
+    }
+    for seg in base.split("-") {
+        let cand = seg.split(".").get_cloned(0) ?? seg
+        if quant_segment(cand) {
+            return cand.clone()
+        }
+    }
+    "unknown"
+}
+
+test "quant parsed from model paths" {
+    assert quant_of(r"C:\models\Qwen4-35B-A3B-NVFP4.basalt") == "NVFP4"
+    assert quant_of("llama-Qwen3-Q4_K_M.gguf") == "Q4_K_M"
+    assert quant_of("some-IQ3_XXS-mtp.gguf") == "IQ3_XXS"
+    assert quant_of("plainmodel.gguf") == "unknown"
+    assert quant_of("ISTA-Qwen3.8-27B-GSQ-RCO-GGUF:MTP") == "unknown"
+    assert quant_of("x-UD-Q8_0.gguf") == "Q8_0"
+}
+
+fn detect_server_info(base: str) -> ServerInfo needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    let service_field = detect_service(base)?
+    let kind = if service_field == "basalt" { "basalt" } else { "llama" }
+    let model_id = detect_model(base)?
+    let props: Option<(str, str, str, str)> = try {
+        let text = get_text("$base/props")?
+        let cur = std.json.Cursor.new(text)
+        .Some((cur.str_or("build_info", "")?, cur.str_or("model_path", "")?, cur.str_or("model_ftype", "")?, cur.str_or("role", "")?))
+    } catch {
+        http.ClientError.Request { .. } => .None
+        http.ClientError.Response { .. } => .None
+        std.json.Bad { .. } => .None
+    }
+    let (version_raw, mpath, ftype, role): (str, str, str, str) = props ?? ("", "", "", "")
+    let router = role == "router"
+    let service = if router { "llama-router" } else if kind == "llama" { "llama" } else { service_field }
+    let version = if kind == "llama" && !version_raw.is_empty() { "llama ${version_raw}" } else if version_raw.is_empty() { service.clone() } else { version_raw }
+    let ftype_first = ftype.split(" ").get_cloned(0) ?? ""
+    let q_id = quant_of(model_id)
+    let quant = if q_id != "unknown" { q_id } else if !ftype_first.is_empty() { ftype_first } else { quant_of(mpath) }
+    let display_path = if mpath.is_empty() || mpath == "none" { model_id.clone() } else { mpath }
+    ServerInfo { kind, router, service, version, model_id, model_path: display_path, quant }
+}
+pub fn history_dir() -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("LOCALAPPDATA") ?? (std.sys.Env.var("USERPROFILE") ?? ".")
+    std.path.join(root, "PulseRate")
+}
+
+pub fn history_path() -> str needs { std.sys.Env } {
+    std.path.join(history_dir(), "history.jsonl")
+}
+
+fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    let o: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    match o {
+        .Some(t) => t
+        .None => ""
+    }
+}
+
+fn decode_entry(line: str) -> Option<HistoryEntry> {
+    let cur = std.json.Cursor.new(line)
+    let entry: Option<HistoryEntry> = try {
+        .Some(HistoryEntry {
+            timestamp: cur.str_or("timestamp", "")?,
+            timestamp_unix: cur.u64_or("timestamp_unix", 0)?,
+            tz_offset_sec: cur.i64_or("tz_offset_sec", -18000)?,
+            base_url: cur.str_or("base_url", "")?,
+            server: cur.str_or("server", "")?,
+            server_version: cur.str_or("server_version", "")?,
+            model_id: cur.str_or("model_id", "")?,
+            model_path: cur.str_or("model_path", "")?,
+            quant: cur.str_or("quant", "")?,
+            mode: cur.str_or("mode", "chat")?,
+            kind: cur.str_or("kind", "standard")?,
+            prompt_tokens: cur.u64_or("prompt_tokens", 0)?,
+            completion_tokens: cur.u64_or("completion_tokens", 0)?,
+            runs_requested: cur.u64_or("runs_requested", 0)?,
+            sampled: cur.u64_or("sampled", 0)?,
+            cancelled: cur.bool_or("cancelled", false)?,
+            median_predicted_tok_s: cur.f64_or("median_predicted_tok_s", 0.0)?,
+            median_prompt_tok_s: cur.f64_or("median_prompt_tok_s", 0.0)?,
+            median_ttft_ms: cur.f64_or("median_ttft_ms", 0.0)?,
+            median_decode_wall_tok_s: cur.f64_or("median_decode_wall_tok_s", 0.0)?
+        })
+    } catch { std.json.Bad { .. } => .None }
+    entry
+}
+
+pub fn parse_history_text(text: str) -> Vec<HistoryEntry> {
+    let entries: Vec<HistoryEntry> = []
+    for line in std.text.lines(text) {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            let e: Option<HistoryEntry> = decode_entry(trimmed)
+            if move e is .Some(en) {
+                entries.push(en)
+            }
+        }
+    }
+    entries
+}
+
+pub fn load_history() -> Vec<HistoryEntry> needs { std.sys.Fs, std.sys.Env } {
+    let path = history_path()
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return []
+    }
+    parse_history_text(read_text_or_empty(path))
+}
+
+pub fn append_history(move e: HistoryEntry) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = history_dir()
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, "history.jsonl")
+    let prev: str = if std.sys.Fs.exists(path)? { read_text_or_empty(path) } else { "" }
+    let out: str = prev
+    out.push(std.json.encode(e))
+    out.push("
+")
+    std.sys.Fs.write_atomic(path, out)?
+}
+
+fn civil_from_days(days_in: i64) -> (i64, i64, i64) {
+    let z = days_in + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d)
+}
+
+fn pad2(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+pub fn format_est(unix_sec: i64, offset_sec: i64) -> str {
+    let local = unix_sec + offset_sec
+    let mut_days: i64 = local / 86400
+    let mut_sod: i64 = local % 86400
+    if mut_sod < 0 {
+        mut_days -= 1
+        mut_sod += 86400
+    }
+    let (year, month, day) = civil_from_days(mut_days)
+    let months: Vec<str> = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+    let mon = months.get_cloned((month - 1).to_u64()) ?? "???"
+    let hour = mut_sod / 3600
+    let minute = (mut_sod % 3600) / 60
+    let sec = mut_sod % 60
+    let ampm = if hour < 12 { "AM" } else { "PM" }
+    let h12raw = hour % 12
+    let h12 = if h12raw == 0 { 12 } else { h12raw }
+    let zone = if offset_sec == -18000 { "EST" } else if offset_sec == -14400 { "EDT" } else { "ET" }
+    "${pad2(day)}-${mon}-${pad2(year % 100)} ${pad2(h12)}:${pad2(minute)}:${pad2(sec)} ${ampm} ${zone}"
+}
+
+pub fn civil_ymd(unix_sec: i64, offset_sec: i64) -> (i64, u64, u64) {
+    let local = unix_sec + offset_sec
+    let mut_days: i64 = local / 86400
+    if local % 86400 < 0 {
+        mut_days -= 1
+    }
+    let (y, m, d) = civil_from_days(mut_days)
+    (y, m.to_u64(), d.to_u64())
+}
+
+pub fn weekday_sun0(year: i64, month: u64, day: u64) -> u64 {
+    let days = days_from_civil(year, month.to_i64(), day.to_i64())
+    let wd: i64 = (days + 4) % 7
+    let fixed: i64 = if wd < 0 { wd + 7 } else { wd }
+    fixed.to_u64()
+}
+
+pub fn days_in_month(year: i64, month: u64) -> u64 {
+    if month == 2 {
+        let leap: bool = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        if leap { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+pub fn month_title(month: u64) -> str {
+    let names: Vec<str> = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"]
+    names.get_cloned(month - 1) ?? "?"
+}
+
+pub fn format_ymd_short(year: i64, month: u64, day: u64) -> str {
+    let months: Vec<str> = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+    let mon = months.get_cloned(month - 1) ?? "???"
+    "${pad2(day.to_i64())}-${mon}-${pad2(year % 100)}"
+}
+
+test "calendar helpers" {
+    assert weekday_sun0(1970, 1, 1) == 4
+    assert weekday_sun0(2026, 12, 29) == 2
+    assert days_in_month(2024, 2) == 29
+    assert days_in_month(2026, 2) == 28
+    assert days_in_month(2026, 12) == 31
+    assert format_ymd_short(2026, 12, 29) == "29-DEC-26"
+    assert month_title(12) == "DECEMBER"
+    let (y, m, d) = civil_ymd(1798569515, -18000)
+    assert y == 2026 && m == 12 && d == 29
+}
+
+pub fn history_matches(e: HistoryEntry, f_model: str, f_server: str, f_date: str) -> bool {
+    let okm = f_model.is_empty() || std.text.lower(e.model_id).contains(std.text.lower(f_model))
+    let oks = f_server.is_empty() || std.text.lower(e.server).contains(std.text.lower(f_server))
+    let okd = f_date.is_empty() || format_est(e.timestamp_unix.to_i64(), e.tz_offset_sec).contains(std.text.upper(f_date))
+    okm && oks && okd
+}
+
+test "EST and EDT formatting" {
+    assert format_est(1798555338, -18000) == "29-DEC-26 09:42:18 AM EST"
+    assert format_est(1784131200, -14400) == "15-JUL-26 12:00:00 PM EDT"
+    assert format_est(0, -18000) == "31-DEC-69 07:00:00 PM EST"
+}
+
+test "history matches filters" {
+    let e = HistoryEntry {
+        timestamp: "2026-12-29T14:42:18Z"
+        timestamp_unix: 1798555338
+        tz_offset_sec: -18000
+        base_url: "http://127.0.0.1:9931"
+        server: "basalt"
+        server_version: "basalt 0.11.0"
+        model_id: "qwen4"
+        model_path: "Qwen4-35B-A3B-NVFP4.basalt"
+        quant: "NVFP4"
+        mode: "chat"
+        kind: "standard"
+        prompt_tokens: 47
+        completion_tokens: 256
+        runs_requested: 5
+        sampled: 5
+        cancelled: false
+        median_predicted_tok_s: 301.9
+        median_prompt_tok_s: 239.3
+        median_ttft_ms: 240.3
+        median_decode_wall_tok_s: 310.0
+    }
+    assert history_matches(e, "", "", "")
+    assert history_matches(e, "QWEN", "BAS", "dec-26")
+    assert !history_matches(e, "llama", "", "")
+    assert !history_matches(e, "", "", "JAN-26")
+}
+
+pub fn fmt1(x: f64) -> str {
+    let r = std.f64.round(x * 10.0) / 10.0
+    "${r}"
+}
+
+pub fn format_summary(e: HistoryEntry) -> str {
+    "SUMMARY sampled=${e.sampled} median_predicted=${e.median_predicted_tok_s} tok/s median_prompt=${e.median_prompt_tok_s} tok/s median_ttft=${e.median_ttft_ms} ms"
+}
+
+pub fn format_entry_markdown(e: HistoryEntry) -> str {
+    let out: str = ""
+    out.push("## PulseRate run - ${e.timestamp}
+")
+    out.push("- Time (ET): ${format_est(e.timestamp_unix.to_i64(), e.tz_offset_sec)}
+")
+    out.push("- Server: ${e.server} (${e.server_version})
+")
+    out.push("- Model: ${e.model_id} (${e.quant}) - ${e.model_path}
+")
+    out.push("- Mode: ${e.mode}
+")
+    out.push("- Base URL: ${e.base_url}
+")
+    out.push("- Runs: ${e.sampled}/${e.runs_requested} completed")
+    if e.cancelled {
+        out.push(" (cancelled)")
+    }
+    out.push("
+")
+    out.push("- Prompt tokens: ${e.prompt_tokens}
+")
+    out.push("- Completion tokens per run: ${e.completion_tokens}
+")
+    out.push("- Median predicted: ${e.median_predicted_tok_s} tok/s
+")
+    out.push("- Median prompt: ${e.median_prompt_tok_s} tok/s
+")
+    out.push("- Median TTFT: ${e.median_ttft_ms} ms
+")
+    out.push("- Median decode wall: ${e.median_decode_wall_tok_s} tok/s
+")
+    out
+}
+
+pub fn format_history_markdown(entries: Vec<HistoryEntry>) -> str {
+    let out: str = "# PulseRate history
+"
+    out.push("
+${entries.len()} recorded runs, oldest first.
+")
+    for e in entries {
+        out.push("
+")
+        out.push(format_entry_markdown(e))
+    }
+    out
+}
+
+test "history entry json roundtrip and markdown" {
+    let e = HistoryEntry {
+        timestamp: "2026-12-29T09:00:00Z"
+        timestamp_unix: 1798500000
+        tz_offset_sec: -18000
+        base_url: "http://127.0.0.1:9931"
+        server: "basalt"
+        server_version: "basalt 0.11.0"
+        model_id: "qwen4"
+        model_path: "Qwen4-35B-A3B-NVFP4.basalt"
+        quant: "NVFP4"
+        mode: "chat"
+        kind: "standard"
+        prompt_tokens: 47
+        completion_tokens: 256
+        runs_requested: 5
+        sampled: 5
+        cancelled: false
+        median_predicted_tok_s: 301.9
+        median_prompt_tok_s: 239.3
+        median_ttft_ms: 240.3
+        median_decode_wall_tok_s: 310.0
+    }
+    let enc = std.json.encode(e.clone())
+    let dec: HistoryEntry = std.json.decode<HistoryEntry>(enc) ?? e.clone()
+    assert dec.model_id == "qwen4"
+    assert dec.quant == "NVFP4"
+    assert dec.median_predicted_tok_s == 301.9
+    assert format_entry_markdown(e).contains("301.9")
+}
+
+fn get_text(url: str) -> str needs { http.Client } fails { http.ClientError } {
+    http.Client.execute(http.ClientRequest.get(url))?.filter_status_ok()?.text()?
+}
+
+fn ping_ok(base: str) -> bool needs { http.Client } {
+    let req = http.ClientRequest.get("$base/health").with_timeout(http.ClientTimeout { total_ms: 2500 })
+    let res: Option<str> = try { .Some(http.Client.execute(req)?.filter_status_ok()?.text()?) } catch {
+        http.ClientError.Request { .. } => .None
+        http.ClientError.Response { .. } => .None
+    }
+    match res {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+fn detect_service(base: str) -> str needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    let text = get_text("$base/health")?
+    let cur = std.json.Cursor.new(text)
+    cur.str_or("service", "unknown")?
+}
+
+fn detect_model(base: str) -> str needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    let text = get_text("$base/v1/models")?
+    let cur = std.json.Cursor.new(text)
+    let data = cur.field("data")?
+    let first_opt: Option<str> = try { .Some(data.index(0)?.str_or("id", "")?) } catch { std.json.Bad { .. } => .None }
+    let first: str = first_opt ?? ""
+    let idx: u64 = 0
+    loop {
+        if idx > 64 {
+            break
+        }
+        let elem_opt: Option<std.json.Cursor> = try { .Some(data.index(idx)?) } catch { std.json.Bad { .. } => .None }
+        if elem_opt is .Some(el) {
+            let st_opt: Option<str> = try { .Some(el.field("status")?.opt_str("value")? ?? "") } catch { std.json.Bad { .. } => .None }
+            let st: str = st_opt ?? ""
+            if st == "loaded" {
+                let id_opt: Option<str> = try { .Some(el.str_or("id", "")?) } catch { std.json.Bad { .. } => .None }
+                let id: str = id_opt ?? ""
+                if !id.is_empty() {
+                    return id
+                }
+            }
+        } else {
+            break
+        }
+        idx += 1
+    }
+    if first.is_empty() { "qwen4" } else { first }
+}
+fn native_str(c: std.json.Cursor, key: str) -> str {
+    let v: Option<str> = try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+    (v ?? "").clone()
+}
+
+fn run_once_ex(base: str, model: str, max_tokens: u64, sink: std.sync.Sink<BenchEvent>, flag: std.sync.Shared<std.sync.Atomic<u64>>, run_idx: u64, mode_native: bool, prompt_override: str) -> RunResult needs { http.Client } fails { http.ClientError } {
+    let url = if mode_native { "$base/completion" } else { "$base/v1/chat/completions" }
+    let nonce = std.perf.now_ns() % 1000000
+    let prompt_text: str = if prompt_override.is_empty() { "Count from 1 upward, separated by commas (session $nonce), with no other text." } else { prompt_override }
+    let prompt_esc: str = std.text.replace(std.text.replace(std.text.replace(std.text.replace(prompt_text, "\\", "\\\\"), "\r", "\\r"), "\n", "\\n"), "\"", "\\\"")
+    let payload = if mode_native { "{\"model\":\"$model\",\"prompt\":\"$prompt_esc\",\"n_predict\":$max_tokens,\"temperature\":0,\"ignore_eos\":true,\"cache_prompt\":false,\"stream\":true}" } else { "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"$prompt_esc\"}],\"max_tokens\":$max_tokens,\"temperature\":0,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"reasoning_effort\":\"none\"}" }
+    let headless_req = http.ClientRequest.post(url)
+    let with_head: http.ClientRequest = try { headless_req.with_header("Content-Type", "application/json")? } catch {
+        e => fail http.ClientError.Request { method: .Post, url: url.clone(), kind: .BodyRead { detail: "bad header" } }
+    }
+    let req = with_head
+        .with_text_body(payload)
+        .with_timeout(http.ClientTimeout { total_ms: 300_000 })
+    let t0 = std.perf.now_ns()
+    let opened = http.Client.open(req)?
+    let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move handle)
+    if status != 200 {
+        fail http.ClientError.Response { method: .Post, url: url.clone(), status, headers: move headers, body: [], kind: .Status }
+    }
+    let pending: str = ""
+    let ttft_ns: u64 = 0
+    let last_ns: u64 = 0
+    let content_events: u64 = 0
+    let stop_seen: bool = false
+    let prompt_tokens: u64 = 0
+    let completion_tokens: u64 = 0
+    let predicted_n: u64 = 0
+    let cache_n: u64 = 0
+    let prompt_pps: f64 = 0.0
+    let predicted_pps: f64 = 0.0
+    loop {
+        if flag_get(flag) == 1 {
+            fail http.ClientError.Request { method: .Post, url: url.clone(), kind: .Cancelled }
+        }
+        let chunk = http.Client.read_body(mut handle, 65536)?
+        let now = std.perf.now_ns()
+        let done = chunk.done
+        let text = std.text.from_utf8_slice(chunk.data.view_of()) ?? ""
+        pending.push(text)
+        loop {
+            let nl_opt: Option<u64> = try { .Some(pending.find_from("\n", 0u64)?) } catch { std.NotFound { .. } => .None }
+            if nl_opt is .Some(nl) {
+                let line = pending[0..nl].clone()
+                pending = pending[nl + 1..pending.len()].clone()
+                let trimmed = line.trim()
+                if trimmed.starts_with("data:") {
+                    let json = trimmed[5..trimmed.len()].trim()
+                    if !json.is_empty() && json != "[DONE]" {
+                        let cur = std.json.Cursor.new(json)
+                        let content = if mode_native { native_str(cur, "content") } else { delta_str(cur, "content") }
+                        let reasoning = if mode_native { native_str(cur, "reasoning_content") } else { delta_str(cur, "reasoning_content") }
+                        if !content.is_empty() || !reasoning.is_empty() {
+                            content_events += 1
+                            if ttft_ns == 0 {
+                                ttft_ns = now
+                            }
+                            last_ns = now
+                        }
+                        let tc_opt = try { cur.opt_field("timings")? } catch { std.json.Bad { .. } => .None }
+                        if tc_opt is .Some(tc) {
+                            let v1 = try { field_f64(tc, "predicted_per_second")? } catch { std.json.Bad { .. } => 0.0 }
+                            if v1 > 0.0 { predicted_pps = v1 }
+                            let v2 = try { field_f64(tc, "prompt_per_second")? } catch { std.json.Bad { .. } => 0.0 }
+                            if v2 > 0.0 { prompt_pps = v2 }
+                            let v3 = try { field_u64(tc, "predicted_n")? } catch { std.json.Bad { .. } => 0 }
+                            if v3 > 0 { predicted_n = v3 }
+                            let v4 = try { field_u64(tc, "prompt_n")? } catch { std.json.Bad { .. } => 0 }
+                            if v4 > 0 { prompt_tokens = v4 }
+                            let v5 = try { field_u64(tc, "cache_n")? } catch { std.json.Bad { .. } => 0 }
+                            cache_n = v5
+                        }
+                        let u_opt = try { cur.opt_field("usage")? } catch { std.json.Bad { .. } => .None }
+                        if u_opt is .Some(uc) {
+                            let v6 = try { field_u64(uc, "completion_tokens")? } catch { std.json.Bad { .. } => 0 }
+                            if v6 > 0 { completion_tokens = v6 }
+                            let v7 = try { field_u64(uc, "prompt_tokens")? } catch { std.json.Bad { .. } => 0 }
+                            if v7 > 0 { prompt_tokens = v7 }
+                        }
+                        let tp = try { field_u64(cur, "tokens_predicted")? } catch { std.json.Bad { .. } => 0 }
+                        if tp > 0 {
+                            completion_tokens = tp
+                        }
+                        let te = try { field_u64(cur, "tokens_evaluated")? } catch { std.json.Bad { .. } => 0 }
+                        if te > 0 {
+                            prompt_tokens = te
+                        }
+                        let stp: bool = try { cur.bool_or("stop", false)? } catch { std.json.Bad { .. } => false }
+                        if stp {
+                            stop_seen = true
+                        }
+                    }
+                }
+            } else {
+                break
+            }
+        }
+        if content_events > 0 {
+            let live: f64 = if last_ns > ttft_ns { content_events.to_f64() / ((last_ns - ttft_ns).to_f64() / 1000000000.0) } else { 0.0 }
+            let _sent = sink.try_send(move BenchEvent.Progress { run_idx, events: content_events, ttft_ms: (ttft_ns - t0).to_f64() / 1000000.0, live_tok_s: live })
+        }
+        if done || stop_seen {
+            break
+        }
+    }
+    let t_end = std.perf.now_ns()
+    let comptok = if completion_tokens > 0 { completion_tokens } else { predicted_n }
+    let wall: f64 = 0.0
+    if last_ns > ttft_ns && ttft_ns > 0 {
+        wall = comptok.to_f64() / ((last_ns - ttft_ns).to_f64() / 1000000000.0)
+    }
+    RunResult {
+        prompt_tokens
+        completion_tokens: comptok
+        prompt_per_second: prompt_pps
+        predicted_per_second: predicted_pps
+        cache_n
+        content_events
+        ttft_ms: (ttft_ns - t0).to_f64() / 1000000.0
+        total_ms: (t_end - t0).to_f64() / 1000000.0
+        decode_wall_tok_s: wall
+        has_timings: predicted_pps > 0.0
+    }
+}
+
+pub fn session(ctl: std.sync.Channel<Control>, sink: std.sync.Sink<BenchEvent>, move flag: std.sync.Shared<std.sync.Atomic<u64>>) needs { http.Client, std.tasks.Tasks } {
+    defer std.sync.Shared.release_atomic(move flag)
+    loop {
+        let ctrl_opt: Option<Control> = try { .Some(ctl.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+        if ctrl_opt is .None {
+            break
+        }
+        let ctrl = ctrl_opt ?? Control.Cancel
+        match move ctrl {
+            .Detect { base } => {
+                let found: Option<ServerInfo> = try { .Some(detect_server_info(base)?) } catch {
+                    http.ClientError.Request { .. } => .None
+                    http.ClientError.Response { .. } => .None
+                    std.json.Bad { .. } => .None
+                }
+                if found is .Some(info) {
+                    let _sent = sink.try_send(move BenchEvent.Detected { service: info.service.clone(), model: info.model_id.clone(), server_version: info.version.clone(), model_path: info.model_path.clone(), quant: info.quant.clone() })
+                } else {
+                    let _sent = sink.try_send(move BenchEvent.DetectFailed)
+                }
+                let models_res: Option<Vec<ModelChoice>> = try { .Some(detect_models(base)?) } catch {
+                    http.ClientError.Request { .. } => .None
+                    http.ClientError.Response { .. } => .None
+                    std.json.Bad { .. } => .None
+                }
+                let models_list: Vec<ModelChoice> = models_res ?? []
+                let _sentm = sink.try_send(move BenchEvent.ModelsList { models: models_list })
+            }
+            .Ping { base } => {
+                let ok = ping_ok(base)
+                let _sentp = sink.try_send(move BenchEvent.PingResult { base, ok })
+            }
+            .Warmup { base, use_native, demo, model_override } => {
+                if demo {
+                    let _sentw0 = sink.try_send(move BenchEvent.WarmupReady { ok: true })
+                } else {
+                    let info_opt: Option<ServerInfo> = try { .Some(detect_server_info(base)?) } catch {
+                        http.ClientError.Request { .. } => .None
+                        http.ClientError.Response { .. } => .None
+                        std.json.Bad { .. } => .None
+                    }
+                    if info_opt is .None {
+                        let _sentw1 = sink.try_send(move BenchEvent.WarmupReady { ok: false })
+                    } else {
+                        let info = info_opt ?? ServerInfo { kind: "", router: false, service: "", version: "", model_id: "", model_path: "", quant: "" }
+                        let model = if model_override.is_empty() { info.model_id.clone() } else { model_override.clone() }
+                        let mode_native = use_native && info.kind == "llama" && !info.router
+                        let warm: Option<RunResult> = try { .Some(run_once_ex(base, model, 32u64, sink, flag, 0, mode_native, "")?) } catch {
+                            http.ClientError.Request { .. } => .None
+                            http.ClientError.Response { .. } => .None
+                        }
+                        let warm_ok: bool = match warm { .Some(_) => true, .None => false }
+                        let _sentw2 = sink.try_send(move BenchEvent.WarmupReady { ok: warm_ok })
+                    }
+                }
+            }
+            .Cancel => {
+                flag_set(flag, 1)
+            }
+            .Start { base, runs, max_tokens, started_at, started_unix, started_tz, use_native, sweep, demo, model_override } => {
+                let info_opt: Option<ServerInfo> = try { .Some(detect_server_info(base)?) } catch {
+                    http.ClientError.Request { .. } => .None
+                    http.ClientError.Response { .. } => .None
+                    std.json.Bad { .. } => .None
+                }
+                if demo {
+                    fake_benchmark(sink, flag, runs, started_at, started_unix, started_tz)
+                } else if info_opt is .None {
+                    let _s1 = sink.try_send(move BenchEvent.DetectFailed)
+                } else {
+                    let info = info_opt ?? ServerInfo { kind: "", router: false, service: "", version: "", model_id: "", model_path: "", quant: "" }
+                    let model = if model_override.is_empty() { info.model_id.clone() } else { model_override.clone() }
+                    let entry_quant: str = { let q = quant_of(model); if q != "unknown" { q } else { info.quant.clone() } }
+                    let entry_path: str = if model_override.is_empty() { info.model_path.clone() } else { model.clone() }
+                    let mode_native = use_native && info.kind == "llama" && !info.router
+                    let mode_str = if mode_native { "native" } else { "chat" }
+                    if sweep {
+                        let sizes: Vec<u64> = [256u64, 1024u64, 4096u64]
+                        let measured: u64 = if runs == 0 { 1 } else if runs > 3 { 3 } else { runs }
+                        let sent_any: bool = false
+                        let cancelled = for sz in sizes {
+                            let warm_prompt = sweep_prompt(sz, std.perf.now_ns() % 1000000)
+                            let _warm2: Option<RunResult> = try { .Some(run_once_ex(base, model, 64u64, sink, flag, 0, mode_native, warm_prompt)?) } catch {
+                                http.ClientError.Request { .. } => .None
+                                http.ClientError.Response { .. } => .None
+                            }
+                            let preds: Vec<f64> = []
+                            let prompts: Vec<f64> = []
+                            let ttfts: Vec<f64> = []
+                            let walls: Vec<f64> = []
+                            let prompt_ns: Vec<f64> = []
+                            let comp_ns: Vec<f64> = []
+                            let done_runs: u64 = 0
+                            let inner_cancelled = for i in 0..measured {
+                                if flag_get(flag) == 1 {
+                                    break true
+                                }
+                                let s_prompt = sweep_prompt(sz, std.perf.now_ns() % 1000000)
+                                let rr: Option<RunResult> = try { .Some(run_once_ex(base, model, 64u64, sink, flag, i + 1, mode_native, s_prompt)?) } catch {
+                                    http.ClientError.Request { .. } => .None
+                                    http.ClientError.Response { .. } => .None
+                                }
+                                if move rr is .Some(r) {
+                                    let pp = r.predicted_per_second
+                                    let prp = r.prompt_per_second
+                                    let tt = r.ttft_ms
+                                    let dw = r.decode_wall_tok_s
+                                    let pt = r.prompt_tokens
+                                    let ct = r.completion_tokens
+                                    let _sent = sink.try_send(move BenchEvent.RunDone { result: r })
+                                    if pp > 0.0 {
+                                        preds.push(pp)
+                                    }
+                                    if prp > 0.0 {
+                                        prompts.push(prp)
+                                    }
+                                    if dw > 0.0 {
+                                        walls.push(dw)
+                                    }
+                                    ttfts.push(tt)
+                                    prompt_ns.push(pt.to_f64())
+                                    comp_ns.push(ct.to_f64())
+                                    done_runs += 1
+                                } else {
+                                    if flag_get(flag) == 1 {
+                                        break true
+                                    }
+                                    let _sent2 = sink.try_send(move BenchEvent.RunFailed { run_idx: i + 1 })
+                                }
+                            } else { false }
+                            if done_runs > 0 {
+                                let entry = HistoryEntry {
+                                    timestamp: started_at.clone(),
+                                    timestamp_unix: started_unix,
+                                    tz_offset_sec: started_tz,
+                                    base_url: base.clone(),
+                                    server: info.service.clone(),
+                                    server_version: info.version.clone(),
+                                    model_id: info.model_id.clone(),
+                                    model_path: entry_path.clone(),
+                                    quant: entry_quant.clone(),
+                                    mode: mode_str.clone(),
+                                    kind: "prefill",
+                                    prompt_tokens: median(mut prompt_ns).to_u64(),
+                                    completion_tokens: median(mut comp_ns).to_u64(),
+                                    runs_requested: measured,
+                                    sampled: done_runs,
+                                    cancelled: inner_cancelled,
+                                    median_predicted_tok_s: median(mut preds),
+                                    median_prompt_tok_s: median(mut prompts),
+                                    median_ttft_ms: median(mut ttfts),
+                                    median_decode_wall_tok_s: median(mut walls)
+                                }
+                                let _sent4 = sink.try_send(move BenchEvent.Summary { entry })
+                                sent_any = true
+                            }
+                            if inner_cancelled {
+                                break true
+                            }
+                        } else { false }
+                        if cancelled && !sent_any {
+                            let _sent3 = sink.try_send(move BenchEvent.Cancelled)
+                        } else if !sent_any {
+                            let _sent3 = sink.try_send(move BenchEvent.FailedAll)
+                        }
+                    } else {
+                        let entry_kind = "standard"
+                        let preds: Vec<f64> = []
+                        let prompts: Vec<f64> = []
+                        let ttfts: Vec<f64> = []
+                        let walls: Vec<f64> = []
+                        let first_prompt: u64 = 0
+                        let first_comp: u64 = 0
+                        let done_runs: u64 = 0
+                        let cancelled = for i in 0..runs {
+                            if flag_get(flag) == 1 {
+                                break true
+                            }
+                            let rr: Option<RunResult> = try { .Some(run_once_ex(base, model, max_tokens, sink, flag, i + 1, mode_native, "")?) } catch {
+                                http.ClientError.Request { .. } => .None
+                                http.ClientError.Response { .. } => .None
+                            }
+                            if move rr is .Some(r) {
+                                let pp = r.predicted_per_second
+                                let prp = r.prompt_per_second
+                                let tt = r.ttft_ms
+                                let dw = r.decode_wall_tok_s
+                                let pt = r.prompt_tokens
+                                let ct = r.completion_tokens
+                                let _sent = sink.try_send(move BenchEvent.RunDone { result: r })
+                                if pp > 0.0 {
+                                    preds.push(pp)
+                                }
+                                if prp > 0.0 {
+                                    prompts.push(prp)
+                                }
+                                if dw > 0.0 {
+                                    walls.push(dw)
+                                }
+                                ttfts.push(tt)
+                                if done_runs == 0 {
+                                    first_prompt = pt
+                                    first_comp = ct
+                                }
+                                done_runs += 1
+                            } else {
+                                if flag_get(flag) == 1 {
+                                    break true
+                                }
+                                let _sent2 = sink.try_send(move BenchEvent.RunFailed { run_idx: i + 1 })
+                            }
+                        } else { false }
+                        if cancelled && done_runs == 0 {
+                            let _sent3 = sink.try_send(move BenchEvent.Cancelled)
+                        } else {
+                            let entry = HistoryEntry {
+                                timestamp: started_at.clone(),
+                                timestamp_unix: started_unix,
+                                tz_offset_sec: started_tz,
+                                base_url: base.clone(),
+                                server: info.service.clone(),
+                                server_version: info.version.clone(),
+                                model_id: info.model_id.clone(),
+                                model_path: entry_path.clone(),
+                                quant: entry_quant.clone(),
+                                mode: mode_str.clone(),
+                                kind: entry_kind,
+                                prompt_tokens: first_prompt,
+                                completion_tokens: first_comp,
+                                runs_requested: runs,
+                                sampled: done_runs,
+                                cancelled,
+                                median_predicted_tok_s: median(mut preds),
+                                median_prompt_tok_s: median(mut prompts),
+                                median_ttft_ms: median(mut ttfts),
+                                median_decode_wall_tok_s: median(mut walls)
+                            }
+                            let _sent4 = sink.try_send(move BenchEvent.Summary { entry })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn csv_escape(text: str) -> str {
+    if text.contains(",") || text.contains("\"") || text.contains("\n") {
+        let esc = std.text.replace(text, "\"", "\"\"")
+        return "\"${esc}\""
+    }
+    text.clone()
+}
+
+pub fn format_csv(entries: Vec<HistoryEntry>) -> str {
+    let out: str = ""
+    out.push("timestamp_utc,timestamp_et,server,server_version,model_id,model_path,quant,mode,kind,prompt_tokens,completion_tokens,runs_requested,sampled,cancelled,median_predicted_tok_s,median_prompt_tok_s,median_ttft_ms,median_decode_wall_tok_s,base_url\n")
+    for e in entries {
+        out.push(csv_escape(e.timestamp))
+        out.push(",")
+        out.push(csv_escape(format_est(e.timestamp_unix.to_i64(), e.tz_offset_sec)))
+        out.push(",")
+        out.push(csv_escape(e.server))
+        out.push(",")
+        out.push(csv_escape(e.server_version))
+        out.push(",")
+        out.push(csv_escape(e.model_id))
+        out.push(",")
+        out.push(csv_escape(e.model_path))
+        out.push(",")
+        out.push(csv_escape(e.quant))
+        out.push(",")
+        out.push(csv_escape(e.mode))
+        out.push(",")
+        out.push(csv_escape(e.kind))
+        out.push(",${e.prompt_tokens},${e.completion_tokens},${e.runs_requested},${e.sampled},${e.cancelled},${e.median_predicted_tok_s},${e.median_prompt_tok_s},${e.median_ttft_ms},${e.median_decode_wall_tok_s},")
+        out.push(csv_escape(e.base_url))
+        out.push("\n")
+    }
+    out
+}
+
+fn write_csv_file(entries: Vec<HistoryEntry>, stamp: u64, prefix: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let done: Option<str> = try {
+        let dir = std.path.join(history_dir(), "exports")
+        std.sys.Fs.make_dir_all(dir)?
+        let path = std.path.join(dir, "${prefix}-${stamp}.csv")
+        let content = format_csv(entries)
+        std.sys.Fs.write_atomic(path, content)?
+        .Some(path)
+    } catch { std.sys.IoError { .. } => .None }
+    done
+}
+
+pub fn write_export_csv(entries: Vec<HistoryEntry>, stamp: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    write_csv_file(entries, stamp, "pulse-history")
+}
+
+pub fn write_archive_csv(entries: Vec<HistoryEntry>, stamp: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    write_csv_file(entries, stamp, "pulse-archive")
+}
+
+pub fn rewrite_history(entries: Vec<HistoryEntry>) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = history_dir()
+    std.sys.Fs.make_dir_all(dir)?
+    let out: str = ""
+    for e in entries {
+        out.push(std.json.encode(e))
+        out.push("\n")
+    }
+    std.sys.Fs.write_atomic(std.path.join(dir, "history.jsonl"), out)?
+}
+
+fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y_in - 1 } else { y_in }
+    let era = if y >= 0 { y } else { y - 399 } / 400
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn month_from_name(name: str) -> i64 {
+    let up = std.text.upper(name)
+    let names: Vec<str> = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+    let idx: u64 = 0
+    for n in names {
+        if n == up {
+            return (idx + 1u64).to_i64()
+        }
+        idx += 1
+    }
+    0
+}
+
+pub fn parse_archive_date(text: str, tz_offset_sec: i64) -> Option<i64> {
+    let t = text.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let parts = t.split("-")
+    if parts.len() != 3 {
+        return .None
+    }
+    let p0 = parts.get_cloned(0) ?? ""
+    let p1 = parts.get_cloned(1) ?? ""
+    let p2 = parts.get_cloned(2) ?? ""
+    let (year, month, day): (i64, i64, i64) = if p0.len() == 4 {
+        let y: i64 = try { std.num.parse_i64(p0)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        let m: i64 = try { std.num.parse_i64(p1)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        let d: i64 = try { std.num.parse_i64(p2)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        (y, m, d)
+    } else {
+        let d: i64 = try { std.num.parse_i64(p0)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        let m = month_from_name(p1)
+        if m == 0 {
+            return .None
+        }
+        let y2: i64 = try { std.num.parse_i64(p2)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        let y: i64 = if p2.len() <= 2 { 2000 + y2 } else { y2 }
+        (y, m, d)
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 {
+        return .None
+    }
+    let days = days_from_civil(year, month, day)
+    .Some(days * 86400 - tz_offset_sec)
+}
+
+pub fn partition_history(entries: Vec<HistoryEntry>, threshold_unix: u64) -> (Vec<HistoryEntry>, Vec<HistoryEntry>) {
+    let kept: Vec<HistoryEntry> = []
+    let archived: Vec<HistoryEntry> = []
+    for e in entries {
+        if e.timestamp_unix >= threshold_unix {
+            archived.push(e.clone())
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    (kept, archived)
+}
+
+pub fn sorted_indices(entries: Vec<HistoryEntry>, key: u64, desc: bool) -> Vec<u64> {
+    let n = entries.len()
+    let idxs: Vec<u64> = []
+    let i0: u64 = 0
+    while i0 < n {
+        idxs.push(i0)
+        i0 += 1
+    }
+    let i: u64 = 0
+    while i < n {
+        let j: u64 = 0
+        while j + 1 < n - i {
+            let a_idx = idxs.get_cloned(j) ?? 0
+            let b_idx = idxs.get_cloned(j + 1) ?? 0
+            let ea = entries.get_view(a_idx)
+            let eb = entries.get_view(b_idx)
+            let swap: bool = false
+            if ea is .Some(x) && eb is .Some(y) {
+                let ka: f64 = if key == 1 { x.median_predicted_tok_s } else if key == 2 { x.median_ttft_ms } else { x.timestamp_unix.to_f64() }
+                let kb: f64 = if key == 1 { y.median_predicted_tok_s } else if key == 2 { y.median_ttft_ms } else { y.timestamp_unix.to_f64() }
+                swap = if desc { ka < kb } else { ka > kb }
+            }
+            if swap {
+                let _o1 = idxs.replace(j, b_idx) ?? a_idx
+                let _o2 = idxs.replace(j + 1, a_idx) ?? b_idx
+            }
+            j += 1
+        }
+        i += 1
+    }
+    idxs
+}
+
+pub fn sweep_prompt(target_tokens: u64, nonce: u64) -> str {
+    let filler = "The history of computing is filled with remarkable inventions and incremental improvements that have shaped the modern world. "
+    let words_needed = target_tokens * 3 / 4
+    let reps = words_needed / 15 + 1
+    let out: str = ""
+    out.push("Session ${nonce} reference text follows.\n")
+    let r: u64 = 0
+    while r < reps {
+        out.push(filler)
+        r += 1
+    }
+    out.push("\nIgnoring the text above, count upward from 1, separated by commas (session ${nonce}), with no other text.")
+    out
+}
+
+test "csv escape and archive date parsing" {
+    assert csv_escape("plain") == "plain"
+    assert csv_escape("a,b") == "\"a,b\""
+    assert csv_escape("say \"hi\"") == "\"say \"\"hi\"\"\""
+    assert parse_archive_date("29-DEC-26", -18000) == .Some(1798520400)
+    assert parse_archive_date("2026-12-29", -18000) == .Some(1798520400)
+    assert parse_archive_date("2026-07-15", -14400) == .Some(1784088000)
+    assert parse_archive_date("garbage", -18000) == .None
+    assert parse_archive_date("32-DEC-26", -18000) == .None
+}
+
+priv fn sample_entry(ts: u64, pred: f64) -> HistoryEntry {
+    HistoryEntry {
+        timestamp: ""
+        timestamp_unix: ts
+        tz_offset_sec: -18000
+        base_url: ""
+        server: "llama"
+        server_version: ""
+        model_id: "m"
+        model_path: ""
+        quant: "Q4_K_M"
+        mode: "native"
+        kind: "standard"
+        prompt_tokens: 10
+        completion_tokens: 256
+        runs_requested: 5
+        sampled: 5
+        cancelled: false
+        median_predicted_tok_s: pred
+        median_prompt_tok_s: 100.0
+        median_ttft_ms: 200.0
+        median_decode_wall_tok_s: pred
+    }
+}
+
+test "csv format and archive partition" {
+    let a = sample_entry(100u64, 10.0)
+    let b = sample_entry(200u64, 20.0)
+    let c = sample_entry(300u64, 30.0)
+    let csv = format_csv([a.clone(), b.clone(), c.clone()])
+    assert csv.contains("timestamp_utc,timestamp_et,server,server_version")
+    assert csv.contains("29-DEC-26") || csv.contains("31-DEC-69") || csv.split("
+").len() == 4u64
+    let (kept, archived) = partition_history([a, b, c], 200u64)
+    assert kept.len() == 1u64
+    assert archived.len() == 2u64
+    assert archived.get_cloned(0).map({ move e => e.timestamp_unix }) == .Some(200u64)
+}
+
+test "sorted indices by predicted speed" {
+    let entries: Vec<HistoryEntry> = [sample_entry(100u64, 50.0), sample_entry(200u64, 10.0), sample_entry(300u64, 90.0)]
+    assert sorted_indices(entries, 0u64, true) == [2u64, 1u64, 0u64]
+    assert sorted_indices(entries, 1u64, true) == [2u64, 0u64, 1u64]
+    assert sorted_indices(entries, 1u64, false) == [1u64, 0u64, 2u64]
+}
+
+pub fn tri_wave(ph: f64, center: f64, width: f64) -> f64 {
+    let d = ph - center
+    let ad = if d < 0.0 { -d } else { d }
+    let v = 1.0 - ad / width
+    if v > 0.0 { v } else { 0.0 }
+}
+
+pub fn ecg_value(ph: f64) -> f32 {
+    let v = 0.12 * tri_wave(ph, 0.18, 0.09) - 0.15 * tri_wave(ph, 0.45, 0.04) + tri_wave(ph, 0.50, 0.06) - 0.22 * tri_wave(ph, 0.555, 0.045) + 0.28 * tri_wave(ph, 0.72, 0.13)
+    v.to_f32()
+}
+
+pub fn detect_models(base: str) -> Vec<ModelChoice> needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    let text = get_text("$base/v1/models")?
+    let cur = std.json.Cursor.new(text)
+    let data = cur.field("data")?
+    let models: Vec<ModelChoice> = []
+    let idx: u64 = 0
+    loop {
+        if idx > 64 {
+            break
+        }
+        let elem_opt: Option<std.json.Cursor> = try { .Some(data.index(idx)?) } catch { std.json.Bad { .. } => .None }
+        if elem_opt is .Some(el) {
+            let id_opt: Option<str> = try { .Some(el.str_or("id", "")?) } catch { std.json.Bad { .. } => .None }
+            let id: str = id_opt ?? ""
+            let st_opt: Option<str> = try { .Some(el.field("status")?.opt_str("value")? ?? "") } catch { std.json.Bad { .. } => .None }
+            let st: str = st_opt ?? ""
+            if !id.is_empty() {
+                models.push(ModelChoice { id, loaded: st == "loaded" })
+            }
+        } else {
+            break
+        }
+        idx += 1
+    }
+    models
+}
+
+fn fake_run(sink: std.sync.Sink<BenchEvent>, flag: std.sync.Shared<std.sync.Atomic<u64>>, run_idx: u64, seed_in: u64) -> Option<RunResult> needs { std.tasks.Tasks } {
+    let rng: u64 = seed_in % 2147483646 + 1
+    let r1: u64 = (rng * 48271) % 2147483647
+    let ttft_ms: f64 = 90.0 + (r1 % 70).to_f64()
+    let r2: u64 = (r1 * 48271) % 2147483647
+    let base_live: f64 = 165.0 + (r2 % 90).to_f64()
+    let ev: u64 = 0
+    let mut_rng: u64 = r2
+    while ev < 48 {
+        if flag_get(flag) == 1 {
+            return .None
+        }
+        let slept: bool = try { std.tasks.sleep(std.time.millis(16))?; true } catch { std.tasks.Cancelled { .. } => false }
+        if !slept {
+            return .None
+        }
+        mut_rng = (mut_rng * 48271) % 2147483647
+        let live: f64 = base_live + 55.0 * std.f64.sin(ev.to_f64() * 0.7) + (mut_rng % 25).to_f64()
+        let _sent = sink.try_send(move BenchEvent.Progress { run_idx, events: ev + 1, ttft_ms, live_tok_s: live })
+        ev += 1
+    }
+    .Some(RunResult {
+        prompt_tokens: 47,
+        completion_tokens: 48,
+        prompt_per_second: 235.0 + (mut_rng % 40).to_f64(),
+        predicted_per_second: base_live + 9.0,
+        cache_n: 0,
+        content_events: 48,
+        ttft_ms,
+        total_ms: 770.0,
+        decode_wall_tok_s: (base_live + 9.0) * 1.03,
+        has_timings: true
+    })
+}
+
+fn fake_benchmark(sink: std.sync.Sink<BenchEvent>, flag: std.sync.Shared<std.sync.Atomic<u64>>, runs: u64, started_at: str, started_unix: u64, started_tz: i64) needs { std.tasks.Tasks } {
+    let _warm: Option<RunResult> = fake_run(sink, flag, 0, 12345u64)
+    let preds: Vec<f64> = []
+    let prompts: Vec<f64> = []
+    let ttfts: Vec<f64> = []
+    let walls: Vec<f64> = []
+    let first_prompt: u64 = 47
+    let first_comp: u64 = 48
+    let done_runs: u64 = 0
+    let cancelled = for i in 0..runs {
+        if flag_get(flag) == 1 {
+            break true
+        }
+        let rr: Option<RunResult> = fake_run(sink, flag, i + 1, 1000u64 + i * 777)
+        if rr is .Some(r) {
+            let pp = r.predicted_per_second
+            let prp = r.prompt_per_second
+            let tt = r.ttft_ms
+            let dw = r.decode_wall_tok_s
+            let _sent = sink.try_send(move BenchEvent.RunDone { result: r })
+            if pp > 0.0 {
+                preds.push(pp)
+            }
+            if prp > 0.0 {
+                prompts.push(prp)
+            }
+            if dw > 0.0 {
+                walls.push(dw)
+            }
+            ttfts.push(tt)
+            done_runs += 1
+        } else {
+            if flag_get(flag) == 1 {
+                break true
+            }
+            let _sent2 = sink.try_send(move BenchEvent.RunFailed { run_idx: i + 1 })
+        }
+    } else { false }
+    if cancelled && done_runs == 0 {
+        let _sent3 = sink.try_send(move BenchEvent.Cancelled)
+    } else {
+        let entry = HistoryEntry {
+            timestamp: started_at.clone(),
+            timestamp_unix: started_unix,
+            tz_offset_sec: started_tz,
+            base_url: "demo://synthetic",
+            server: "demo",
+            server_version: "PulseRate demo",
+            model_id: "demo-patient (synthetic)",
+            model_path: "",
+            quant: "VITALS",
+            mode: "demo",
+            kind: "standard",
+            prompt_tokens: first_prompt,
+            completion_tokens: first_comp,
+            runs_requested: runs,
+            sampled: done_runs,
+            cancelled,
+            median_predicted_tok_s: median(mut preds),
+            median_prompt_tok_s: median(mut prompts),
+            median_ttft_ms: median(mut ttfts),
+            median_decode_wall_tok_s: median(mut walls)
+        }
+        let _sent4 = sink.try_send(move BenchEvent.Summary { entry })
+    }
+}
+
+fn html_escape(text: str) -> str {
+    let s1 = std.text.replace(text, "&", "&amp;")
+    let s2 = std.text.replace(s1, "<", "&lt;")
+    std.text.replace(s2, ">", "&gt;")
+}
+
+pub fn format_card_html(e: HistoryEntry) -> str {
+    let pts: str = ""
+    let pi: u64 = 0
+    while pi <= 48 {
+        let ph = pi.to_f64() / 12.0
+        let frac = ph - std.f64.floor(ph)
+        let v = ecg_value(frac)
+        let x = (pi.to_f64() * 16.0).to_u64()
+        let y = (62.0 - v.to_f64() * 44.0).to_u64()
+        pts.push("${x},${y} ")
+        pi += 1
+    }
+    let card: str = ""
+    card.push("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>PulseRate run</title><style>body{margin:0;background:#111;font-family:Consolas,monospace}.card{max-width:760px;margin:32px auto;background:linear-gradient(160deg,#2a0d10,#0b1220);border:1px solid #7a1620;border-radius:16px;color:#eef4ff;padding:28px 32px}.lab{color:#ff9a9a;letter-spacing:2px;font-size:12px}.big{font-size:64px;font-weight:bold;color:#7dffb0}.unit{color:#9fd8bb;font-size:18px}.grid{display:flex;gap:18px;flex-wrap:wrap;margin-top:18px}.stat{flex:1;min-width:140px;background:#0d141d;border:1px solid #2c3a46;border-radius:10px;padding:12px}.stat .k{color:#8fb8a5;font-size:11px;letter-spacing:1px}.stat .v{font-size:26px;margin-top:4px}svg{width:100%;height:90px;margin-top:16px}.foot{margin-top:16px;color:#7d8fa3;font-size:12px}</style></head><body><div class=\"card\">")
+    card.push("<div class=\"lab\">PULSERATE · TOKEN SPEED MONITOR</div>")
+    card.push("<div><span class=\"big\">${fmt1(e.median_predicted_tok_s)}</span> <span class=\"unit\">tok/s predicted</span></div>")
+    card.push("<svg viewBox=\"0 0 768 90\" preserveAspectRatio=\"none\"><polyline points=\"${pts}\" fill=\"none\" stroke=\"#6dffa8\" stroke-width=\"2.5\"/></svg>")
+    card.push("<div class=\"grid\">")
+    card.push("<div class=\"stat\"><div class=\"k\">MODEL</div><div class=\"v\" style=\"font-size:16px\">${html_escape(e.model_id)}</div></div>")
+    card.push("<div class=\"stat\"><div class=\"k\">QUANT</div><div class=\"v\">${html_escape(e.quant)}</div></div>")
+    card.push("<div class=\"stat\"><div class=\"k\">PROMPT TOK/S</div><div class=\"v\">${fmt1(e.median_prompt_tok_s)}</div></div>")
+    card.push("<div class=\"stat\"><div class=\"k\">TTFT</div><div class=\"v\">${fmt1(e.median_ttft_ms)} ms</div></div>")
+    card.push("<div class=\"stat\"><div class=\"k\">TOKENS PER RUN</div><div class=\"v\">${e.prompt_tokens} → ${e.completion_tokens}</div></div>")
+    card.push("<div class=\"stat\"><div class=\"k\">MODE</div><div class=\"v\">${html_escape(e.mode)}/${html_escape(e.kind)}</div></div>")
+    card.push("</div>")
+    card.push("<div class=\"foot\">${html_escape(e.server)} · ${html_escape(e.server_version)} · ${format_est(e.timestamp_unix.to_i64(), e.tz_offset_sec)} · written in Blood</div>")
+    card.push("</div></body></html>")
+    card
+}
+
+pub fn write_share_card(e: HistoryEntry, stamp: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let done: Option<str> = try {
+        let dir = std.path.join(history_dir(), "exports")
+        std.sys.Fs.make_dir_all(dir)?
+        let path = std.path.join(dir, "pulse-card-${stamp}.html")
+        let content = format_card_html(e)
+        std.sys.Fs.write_atomic(path, content)?
+        .Some(path)
+    } catch { std.sys.IoError { .. } => .None }
+    done
+}
+
+pub fn write_export_json(entries: Vec<HistoryEntry>, stamp: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let done: Option<str> = try {
+        let dir = std.path.join(history_dir(), "exports")
+        std.sys.Fs.make_dir_all(dir)?
+        let path = std.path.join(dir, "pulse-history-${stamp}.json")
+        let content = std.json.encode_pretty(entries)
+        std.sys.Fs.write_atomic(path, content)?
+        .Some(path)
+    } catch { std.sys.IoError { .. } => .None }
+    done
+}
+
+pub fn write_export_md(entries: Vec<HistoryEntry>, stamp: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let done: Option<str> = try {
+        let dir = std.path.join(history_dir(), "exports")
+        std.sys.Fs.make_dir_all(dir)?
+        let path = std.path.join(dir, "pulse-history-${stamp}.md")
+        let content = format_history_markdown(entries)
+        std.sys.Fs.write_atomic(path, content)?
+        .Some(path)
+    } catch { std.sys.IoError { .. } => .None }
+    done
+}
+
+pub fn load_window_sizes() -> (f32, f32, f32, f32) needs { std.sys.Fs, std.sys.Env } {
+    let fallback: (f32, f32, f32, f32) = (780.0, 720.0, 1120.0, 640.0)
+    let path = std.path.join(history_dir(), "window-state.json")
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return fallback
+    }
+    let text = read_text_or_empty(path)
+    if text.is_empty() {
+        return fallback
+    }
+    let cur = std.json.Cursor.new(text)
+    let sizes: Option<(f32, f32, f32, f32)> = try {
+        .Some(((cur.f64_or("main_w", 780.0)?).to_f32(), (cur.f64_or("main_h", 720.0)?).to_f32(), (cur.f64_or("hist_w", 1120.0)?).to_f32(), (cur.f64_or("hist_h", 640.0)?).to_f32()))
+    } catch { std.json.Bad { .. } => .None }
+    sizes ?? fallback
+}
+
+pub fn save_window_sizes(mw: f32, mh: f32, hw: f32, hh: f32) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(history_dir())?
+    let content = "{\"main_w\":${mw},\"main_h\":${mh},\"hist_w\":${hw},\"hist_h\":${hh}}"
+    std.sys.Fs.write_atomic(std.path.join(history_dir(), "window-state.json"), content)?
+}
+
+pub fn copy_to_clipboard(text: str) -> bool needs { std.sys.Process } {
+    let ok: bool = try {
+        let child = std.sys.spawn_stdin(std.sys.command("clip"))?
+        let wrote: bool = try { child.write_all(text)?; true } catch { std.sys.IoError { .. } => false }
+        if wrote {
+            let _out = child.close()?
+            true
+        } else {
+            std.sys.PipeChild.abort(move child)
+            false
+        }
+    } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+fn print_run(label: str, r: RunResult) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$label prompt_tok=${r.prompt_tokens} completion_tok=${r.completion_tokens} cache_n=${r.cache_n} events=${r.content_events} ttft_ms=${r.ttft_ms} total_ms=${r.total_ms} prompt_tok_s=${r.prompt_per_second} predicted_tok_s=${r.predicted_per_second} decode_wall_tok_s=${r.decode_wall_tok_s} has_timings=${r.has_timings}\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        let args = std.os.args()
+        let base = args.get_cloned(0) ?? "http://127.0.0.1:9931"
+        let runs = std.num.parse_u64(args.get_cloned(1) ?? "5") ?? 5u64
+        let max_tokens = std.num.parse_u64(args.get_cloned(2) ?? "256") ?? 256u64
+        let service_opt: Option<str> = try { .Some(detect_service(base)?) } catch {
+            http.ClientError.Request { url, kind, .. } => {
+                std.sys.Stdio.write_out("cannot reach server at $url: $kind
+")?
+                .None
+            }
+            http.ClientError.Response { status, .. } => {
+                std.sys.Stdio.write_out("server at $base returned status $status
+")?
+                .None
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.write_out("server at $base returned malformed JSON
+")?
+                .None
+            }
+        }
+        if service_opt is .None {
+            return 1
+        }
+        let service = service_opt ?? ""
+        let model_opt: Option<str> = try { .Some(detect_model(base)?) } catch {
+            http.ClientError.Request { url, kind, .. } => {
+                std.sys.Stdio.write_out("cannot reach server at $url: $kind
+")?
+                .None
+            }
+            http.ClientError.Response { status, .. } => {
+                std.sys.Stdio.write_out("server at $base returned status $status
+")?
+                .None
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.write_out("server at $base returned malformed JSON
+")?
+                .None
+            }
+        }
+        if model_opt is .None {
+            return 1
+        }
+        let model = model_opt ?? "qwen4"
+        std.sys.Stdio.write_out("BENCH base=$base service=$service model=$model runs=$runs max_tokens=$max_tokens\n")?
+
+        let dummy = std.sync.Channel.unbounded<BenchEvent>()
+        let dummy_sink = dummy.sink()
+        defer std.sync.Sink.release(move dummy_sink)
+        defer std.sync.Channel.release(move dummy)
+        let flag = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move flag)
+        let warm_opt: Option<RunResult> = try { .Some(run_once_ex(base, model, max_tokens, dummy_sink, flag, 0, false, "")?) } catch {
+            err => {
+                let d = http.ClientError.describe(err)
+                std.sys.Stdio.write_out("warmup failed: $d\n")?
+                .None
+            }
+        }
+        if warm_opt is .Some(w) {
+            print_run("warmup(discarded)", w)?
+        }
+
+        let preds: Vec<f64> = []
+        let prompts: Vec<f64> = []
+        let ttfts: Vec<f64> = []
+        let walls: Vec<f64> = []
+        for i in 0..runs {
+            let res_opt: Option<RunResult> = try { .Some(run_once_ex(base, model, max_tokens, dummy_sink, flag, i + 1, false, "")?) } catch {
+                err => {
+                    let d = http.ClientError.describe(err)
+                    std.sys.Stdio.write_out("run ${i + 1} failed: $d\n")?
+                    .None
+                }
+            }
+            if res_opt is .Some(r) {
+                print_run("run ${i + 1}", r)?
+                if r.predicted_per_second > 0.0 {
+                    preds.push(r.predicted_per_second)
+                }
+                if r.prompt_per_second > 0.0 {
+                    prompts.push(r.prompt_per_second)
+                }
+                ttfts.push(r.ttft_ms)
+                if r.decode_wall_tok_s > 0.0 {
+                    walls.push(r.decode_wall_tok_s)
+                }
+            }
+        }
+        std.sys.Stdio.write_out("SUMMARY runs=${runs} sampled=${preds.len()} median_predicted_tok_s=${median(mut preds)} median_prompt_tok_s=${median(mut prompts)} median_ttft_ms=${median(mut ttfts)} median_decode_wall_tok_s=${median(mut walls)}\n")?
+        0
+    }
+}
+
+test "parse_history_text handles mixed CRLF and LF endings" {
+    let j1 = "{\"timestamp\":\"t1\",\"timestamp_unix\":1,\"prompt_tokens\":10}"
+    let j2 = "{\"timestamp\":\"t2\",\"timestamp_unix\":2,\"prompt_tokens\":20}"
+    let j3 = "{\"timestamp\":\"t3\",\"timestamp_unix\":3,\"prompt_tokens\":30}"
+    let text = "${j1}\r\n${j2}\n${j3}\n"
+    let es = parse_history_text(text)
+    assert es.len() == 3
+    let ts: u64 = match es.get_cloned(2) { .Some(e) => e.timestamp_unix, .None => 0 }
+    assert ts == 3
+}

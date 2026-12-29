@@ -1,0 +1,25 @@
+name: build
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri 'https://blood-lang.org/install.ps1' -OutFile "$env:TEMP\blood-install.ps1"
+          & powershell -ExecutionPolicy Bypass -File "$env:TEMP\blood-install.ps1" -Version 0.0.26
+          echo "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - name: Install LLVM
+        shell: pwsh
+        run: |
+          winget install --id LLVM.LLVM -e --accept-source-agreements --accept-package-agreements
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+      - name: Check, lint, test, build
+        shell: pwsh
+        run: |
+          blood check
+          blood lint
+          blood test
+          blood build pulserate.main -o pulserate-ui.exe

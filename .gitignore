@@ -1,0 +1,26 @@
+# Build outputs
+*.exe
+*.pdb
+*.obj
+*.o
+*.dll
+*.dylib
+*.so
+*.lib
+*.exp
+*.ilk
+build/
+out/
+
+# Editor / OS noise
+.vscode/
+.idea/
+*.user
+*.swp
+*~
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Logs / local scratch
+*.log

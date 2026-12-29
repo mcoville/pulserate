@@ -1,0 +1,482 @@
+namespace pulserate
+
+// 20 tok/s -> 1 beat/s (a normal 60 BPM monitor trace). 1 Hz is also the ceiling
+// so fast runs keep wide spacing between peaks; charge adds a bounded rise.
+// Inactivity is handled in Poll (the rate target drops to zero).
+fn beat_hz(live: f64, charge: f32) -> f64 {
+    let base: f64 = std.num.min<f64>(std.num.max<f64>(live / 20.0, 0.25), 1.0)
+    let ch: f64 = std.num.min<f64>(std.num.max<f64>(charge.to_f64(), 0.0), 1.0)
+    base + ch * 0.35
+}
+
+// Smooth beat phase at frame time `t`: the phase is integrated over wall time
+// in Poll (so tempo changes never make the trace jump); this extrapolates from
+// the last Poll anchor to the frame's presentation time so painting stays at
+// full frame rate. Result is in [0, 1).
+fn beat_phase_at(phase0: f64, rate: f64, anchor_ns: u64, t: ui.Time) -> f64 {
+    if t.ns == 0 {
+        return phase0
+    }
+    let dt: f64 = if t.ns >= anchor_ns { (t.ns - anchor_ns).to_f64() / 1000000000.0 } else { -((anchor_ns - t.ns).to_f64()) / 1000000000.0 }
+    let raw = phase0 + dt * rate
+    raw - std.f64.floor(raw)
+}
+
+fn paint_monitor(samples: Vec<f32>, live: f64, beat_phase: f64, beat_rate: f64, beat_anchor_ns: u64, x0: f32, w: f32, total_w: f32, charge: f32, flash: f32, alarm: bool, dim: f32, draw_heart: bool, mut c: ui.canvas.Ctx, t: ui.Time) {
+    let h: f32 = 150.0
+    let grid = ui.canvas.StrokeStyle { width: 1.0, ink: if alarm { ui.Color.srgb(30, 70, 110, 0.5) } else { ui.Color.srgb(24, 84, 48, 0.5) } }
+    let gstart: f64 = std.f64.floor(x0.to_f64() / 44.0) + 1.0
+    let gstep: u64 = 0
+    let mut_gi: u64 = gstep
+    while (gstart + mut_gi.to_f64()) * 44.0 < x0.to_f64() + w.to_f64() {
+        let gx_global = (gstart + mut_gi.to_f64()) * 44.0
+        let gx: f32 = (gx_global - x0.to_f64()).to_f32()
+        c.line(ui.canvas.Pt.new(gx, 0.0), ui.canvas.Pt.new(gx, h), grid)
+        mut_gi += 1
+    }
+    let mut_gy: f32 = 0.0
+    while mut_gy <= h {
+        c.line(ui.canvas.Pt.new(0.0, mut_gy), ui.canvas.Pt.new(w, mut_gy), grid)
+        mut_gy += 30.0
+    }
+    let rate: f64 = std.num.max<f64>(beat_rate, 0.0)
+    let freq: f64 = std.num.max<f64>(rate, 0.0001)
+    // Fade the waveform amplitude as the rate decays to zero so inactivity
+    // settles into a calm flatline instead of a frozen cramped trace.
+    let beat_env: f64 = std.num.min<f64>(rate / 0.2, 1.0)
+    let norm: f64 = std.num.min<f64>(std.num.max<f64>(live / 400.0, 0.0), 1.0)
+    // 2x the previous QRS/T amplitude (both highs and lows), capped to fit the
+    // 150pt monitor with the baseline lowered to leave headroom above.
+    let raw_amp: f64 = 6.0 + std.f64.sqrt(norm) * 58.0 + charge.to_f64() * 10.0
+    let amp: f32 = (std.num.min<f64>(raw_amp * 2.0, 96.0) * beat_env).to_f32()
+    let mid: f32 = 102.0
+    let beats_window = freq * 10.0
+    let phase_now = beat_phase_at(beat_phase, freq, beat_anchor_ns, t)
+    let pts: Vec<ui.canvas.Pt> = []
+    let step: f32 = std.num.max<f32>(w / 165.0, 3.0)
+    let x0d = x0.to_f64()
+    let mut_x: f32 = if x0 > 0.0 { -step } else { 0.0 }
+    while mut_x <= w {
+        let u = (x0d + mut_x.to_f64()) / total_w.to_f64()
+        let raw = phase_now - (1.0 - u) * beats_window
+        let ph = raw - std.f64.floor(raw)
+        pts.push(ui.canvas.Pt.new(mut_x, mid - pulserate.bench.ecg_value(ph) * amp))
+        mut_x += step
+    }
+    let core = ui.canvas.StrokeStyle { width: 3.0, ink: if alarm { ui.Color.srgb(110, 190, 255, 1.0) } else { ui.Color.srgb(110, 255, 175, 1.0) } }
+    let i0: u64 = 1
+    let mut_i: u64 = i0
+    while mut_i < pts.len() {
+        let a = pts.get_cloned(mut_i - 1) ?? ui.canvas.Pt.new(0.0, mid)
+        let b = pts.get_cloned(mut_i) ?? a
+        c.line(a, b, core)
+        mut_i += 1
+    }
+    let base_line = ui.canvas.StrokeStyle { width: 1.0, ink: if alarm { ui.Color.srgb(30, 70, 110, 0.7) } else { ui.Color.srgb(24, 84, 48, 0.7) } }
+    c.line(ui.canvas.Pt.new(0.0, 140.0), ui.canvas.Pt.new(w, 140.0), base_line)
+    let hist_style = ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.srgb(110, 220, 255, 0.85) }
+    if samples.len() > 1 {
+        let n = samples.len()
+        let stride: u64 = std.num.max<u64>(n / 80, 1)
+        let prev0 = ui.canvas.Pt.new(0.0, 140.0)
+        let mut_prev: ui.canvas.Pt = prev0
+        let mut_drawn: bool = false
+        let k0: u64 = 0
+        let mut_k: u64 = k0
+        while mut_k < n {
+            if mut_k % stride == 0 {
+                let sv = samples.get_cloned(mut_k) ?? 0.0
+                let gx = mut_k.to_f64() / (n - 1).to_f64() * total_w.to_f64()
+                let at = ui.canvas.Pt.new((gx - x0d).to_f32(), 140.0 - sv * 30.0)
+                if mut_drawn && gx >= x0d && gx <= x0d + w.to_f64() {
+                    c.line(mut_prev, at, hist_style)
+                }
+                mut_prev = at
+                mut_drawn = true
+            }
+            mut_k += 1
+        }
+    }
+    // Leading-edge beat glow: a bright cursor dot rides the sweep head and
+    // flares exactly on the R peak (same phase 0.5 as the beep and heart).
+    let lead_pulse = pulserate.bench.tri_wave(phase_now, 0.50, 0.22)
+    if draw_heart && lead_pulse > 0.03 && rate > 0.05 {
+        let gy = mid - pulserate.bench.ecg_value(phase_now) * amp
+        let gx = w - 3.0
+        let gr: f32 = (1.5 + lead_pulse * 4.0).to_f32()
+        let gink = ui.Color.srgb(200, 255, 225, (0.15 + lead_pulse * 0.8).to_f32())
+        let gc = ui.canvas.Pt.new(gx, gy)
+        let gseg: u64 = 1
+        let mut_gseg: u64 = gseg
+        let mut_gprev0 = ui.canvas.Pt.new(gx + gr, gy)
+        let mut_gprev: ui.canvas.Pt = mut_gprev0
+        while mut_gseg <= 8 {
+            let th = mut_gseg.to_f64() * 0.7853981634
+            let gat = ui.canvas.Pt.new(gx + (gr.to_f64() * std.f64.cos(th)).to_f32(), gy + (gr.to_f64() * std.f64.sin(th)).to_f32())
+            c.tri_solid(gc, mut_gprev, gat, gink, 0u32)
+            mut_gprev = gat
+            mut_gseg += 1
+        }
+    }
+    if draw_heart {
+        let beat_ph = phase_now - std.f64.floor(phase_now)
+        let pulse_env: f64 = std.num.min<f64>(std.num.max<f64>(rate / 0.4, 0.0), 1.0)
+        let pulse = pulserate.bench.tri_wave(beat_ph, 0.50, 0.22) * pulse_env
+        let hr: f32 = (11.0 + pulse * (norm * 6.0 + 2.0)).to_f32()
+        let cx: f32 = w - 36.0
+        let cy: f32 = 30.0
+        let heart_ink = ui.Color.srgb(255, 80, 120, 1.0)
+        let hs = ui.canvas.StrokeStyle { width: 3.0, ink: heart_ink }
+        let center = ui.canvas.Pt.new(cx, cy)
+        let prev0 = ui.canvas.Pt.new(cx, cy - hr)
+        let mut_prev_h: ui.canvas.Pt = prev0
+        let hi0: u64 = 0
+        let mut_hi: u64 = hi0
+        while mut_hi <= 24 {
+            let th = mut_hi.to_f64() * 0.2617993877
+            let sn = std.f64.sin(th)
+            let cs = std.f64.cos(th)
+            let sx = 16.0 * sn * sn * sn
+            let sy = 13.0 * cs - 5.0 * std.f64.cos(2.0 * th) - 2.0 * std.f64.cos(3.0 * th) - std.f64.cos(4.0 * th)
+            let at = ui.canvas.Pt.new(cx + (sx * hr.to_f64() / 16.0).to_f32(), cy - (sy * hr.to_f64() / 16.0).to_f32())
+            if mut_hi > 0 {
+                c.tri_solid(center, mut_prev_h, at, heart_ink, 0u32)
+                c.line(mut_prev_h, at, hs)
+            }
+            mut_prev_h = at
+            mut_hi += 1
+        }
+    }
+    if dim > 0.0 {
+        let dk = ui.Color.srgb(0, 0, 0, dim * 0.55)
+        c.tri_solid(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(w, 0.0), ui.canvas.Pt.new(w, h), dk, 0u32)
+        c.tri_solid(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(w, h), ui.canvas.Pt.new(0.0, h), dk, 0u32)
+    }
+    if flash > 0.0 {
+        let fl = ui.Color.srgb(255, 255, 255, flash * 0.5)
+        c.tri_solid(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(w, 0.0), ui.canvas.Pt.new(w, h), fl, 0u32)
+        c.tri_solid(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(w, h), ui.canvas.Pt.new(0.0, h), fl, 0u32)
+    }
+}
+
+fn paint_heart(mut c: ui.canvas.Ctx, t: ui.Time, beat_phase: f64, beat_rate: f64, beat_anchor_ns: u64) {
+    let ph = beat_phase_at(beat_phase, beat_rate, beat_anchor_ns, t)
+    let pulse_env: f64 = std.num.min<f64>(std.num.max<f64>(beat_rate / 0.4, 0.0), 1.0)
+    let pulse = pulserate.bench.tri_wave(ph, 0.50, 0.25) * pulse_env
+    let hr: f32 = (13.0 + pulse * 5.0).to_f32()
+    let cx: f32 = 32.0
+    let cy: f32 = 26.0
+    let ink = ui.Color.srgb(255, 80, 120, 1.0)
+    let hs = ui.canvas.StrokeStyle { width: 3.0, ink }
+    let center = ui.canvas.Pt.new(cx, cy)
+    let prev0 = ui.canvas.Pt.new(cx, cy - hr)
+    let mut_prev_h: ui.canvas.Pt = prev0
+    let hi0: u64 = 0
+    let mut_hi: u64 = hi0
+    while mut_hi <= 24 {
+        let th = mut_hi.to_f64() * 0.2617993877
+        let sn = std.f64.sin(th)
+        let cs = std.f64.cos(th)
+        let sx = 16.0 * sn * sn * sn
+        let sy = 13.0 * cs - 5.0 * std.f64.cos(2.0 * th) - 2.0 * std.f64.cos(3.0 * th) - std.f64.cos(4.0 * th)
+        let at = ui.canvas.Pt.new(cx + (sx * hr.to_f64() / 16.0).to_f32(), cy - (sy * hr.to_f64() / 16.0).to_f32())
+        if mut_hi > 0 {
+            c.tri_solid(center, mut_prev_h, at, ink, 0u32)
+            c.line(mut_prev_h, at, hs)
+        }
+        mut_prev_h = at
+        mut_hi += 1
+    }
+}
+
+fn paint_history_icon(mut c: ui.canvas.Ctx, t: ui.Time, cx: f32, cy: f32, rad: f32) {
+    let ink = ui.Color.srgb(140, 230, 255, 1.0)
+    let st = ui.canvas.StrokeStyle { width: 2.5, ink }
+    c.arc(ui.canvas.Pt.new(cx, cy), rad, 0.0, 6.28319, st)
+    c.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(cx - rad * 0.35, cy - rad * 0.55), st)
+    let t_sec = t.ns.to_f64() / 1000000000.0
+    let ang = t_sec * 1.5
+    let hx = cx + (rad.to_f64() * 0.72 * std.f64.sin(ang)).to_f32()
+    let hy = cy - (rad.to_f64() * 0.72 * std.f64.cos(ang)).to_f32()
+    c.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(hx, hy), st)
+    let dot = ui.canvas.StrokeStyle { width: 4.0, ink }
+    c.arc(ui.canvas.Pt.new(cx, cy), rad * 0.11, 0.0, 6.28319, dot)
+    let ax = cx + rad * 0.7
+    let ay = cy - rad * 0.7
+    c.line(ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(ax - rad * 0.38, ay), st)
+    c.line(ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(ax, ay + rad * 0.38), st)
+}
+
+fn paint_power(mut c: ui.canvas.Ctx, t: ui.Time) {
+    let _unused_t = t
+    let ink = ui.Color.srgb(255, 95, 95, 1.0)
+    let st = ui.canvas.StrokeStyle { width: 3.0, ink }
+    c.arc(ui.canvas.Pt.new(20.0, 21.0), 11.0, -1.02, 5.26, st)
+    c.line(ui.canvas.Pt.new(20.0, 6.0), ui.canvas.Pt.new(20.0, 19.0), st)
+}
+
+fn paint_share_icon(mut c: ui.canvas.Ctx, t: ui.Time) {
+    let _unused_t = t
+    let st = ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.srgb(180, 240, 255, 1.0) }
+    c.line(ui.canvas.Pt.new(7.0, 14.0), ui.canvas.Pt.new(7.0, 27.0), st)
+    c.line(ui.canvas.Pt.new(7.0, 27.0), ui.canvas.Pt.new(23.0, 27.0), st)
+    c.line(ui.canvas.Pt.new(23.0, 27.0), ui.canvas.Pt.new(23.0, 14.0), st)
+    c.line(ui.canvas.Pt.new(15.0, 21.0), ui.canvas.Pt.new(15.0, 6.0), st)
+    c.line(ui.canvas.Pt.new(10.0, 11.0), ui.canvas.Pt.new(15.0, 6.0), st)
+    c.line(ui.canvas.Pt.new(20.0, 11.0), ui.canvas.Pt.new(15.0, 6.0), st)
+}
+
+fn paint_copy_icon(mut c: ui.canvas.Ctx, t: ui.Time) {
+    let _unused_t = t
+    let outline = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(180, 240, 255, 1.0) }
+    let fill = ui.Color.srgb(28, 38, 48, 1.0)
+    c.line(ui.canvas.Pt.new(7.0, 3.0), ui.canvas.Pt.new(23.0, 3.0), outline)
+    c.line(ui.canvas.Pt.new(23.0, 3.0), ui.canvas.Pt.new(23.0, 19.0), outline)
+    c.line(ui.canvas.Pt.new(23.0, 19.0), ui.canvas.Pt.new(11.0, 19.0), outline)
+    c.line(ui.canvas.Pt.new(11.0, 19.0), ui.canvas.Pt.new(11.0, 9.0), outline)
+    c.tri_solid(ui.canvas.Pt.new(11.0, 9.0), ui.canvas.Pt.new(27.0, 9.0), ui.canvas.Pt.new(27.0, 27.0), fill, 0u32)
+    c.tri_solid(ui.canvas.Pt.new(11.0, 9.0), ui.canvas.Pt.new(27.0, 27.0), ui.canvas.Pt.new(11.0, 27.0), fill, 0u32)
+    c.line(ui.canvas.Pt.new(11.0, 9.0), ui.canvas.Pt.new(27.0, 9.0), outline)
+    c.line(ui.canvas.Pt.new(27.0, 9.0), ui.canvas.Pt.new(27.0, 27.0), outline)
+    c.line(ui.canvas.Pt.new(27.0, 27.0), ui.canvas.Pt.new(11.0, 27.0), outline)
+    c.line(ui.canvas.Pt.new(11.0, 27.0), ui.canvas.Pt.new(11.0, 9.0), outline)
+}
+
+fn paint_switch(mut c: ui.canvas.Ctx, t: ui.Time, on: bool, disabled: bool) {
+    let _unused_t = t
+    let track = if disabled { ui.Color.srgb(45, 48, 52, 1.0) } else if on { ui.Color.srgb(18, 110, 64, 1.0) } else { ui.Color.srgb(52, 58, 66, 1.0) }
+    let line_ink = if disabled { ui.Color.srgb(90, 95, 100, 1.0) } else if on { ui.Color.srgb(80, 255, 170, 1.0) } else { ui.Color.srgb(150, 160, 170, 1.0) }
+    let ls = ui.canvas.StrokeStyle { width: 2.0, ink: line_ink }
+    c.tri_solid(ui.canvas.Pt.new(7.0, 9.0), ui.canvas.Pt.new(57.0, 9.0), ui.canvas.Pt.new(57.0, 23.0), track, 0u32)
+    c.tri_solid(ui.canvas.Pt.new(7.0, 9.0), ui.canvas.Pt.new(57.0, 23.0), ui.canvas.Pt.new(7.0, 23.0), track, 0u32)
+    c.line(ui.canvas.Pt.new(14.0, 9.0), ui.canvas.Pt.new(50.0, 9.0), ls)
+    c.line(ui.canvas.Pt.new(14.0, 23.0), ui.canvas.Pt.new(50.0, 23.0), ls)
+    c.arc(ui.canvas.Pt.new(14.0, 16.0), 7.0, 1.5708, 4.71239, ls)
+    c.arc(ui.canvas.Pt.new(50.0, 16.0), 7.0, -1.5708, 1.5708, ls)
+    let kx: f32 = if on { 48.0 } else { 16.0 }
+    let knob = if disabled { ui.Color.srgb(140, 140, 140, 1.0) } else { ui.Color.srgb(245, 245, 245, 1.0) }
+    let center = ui.canvas.Pt.new(kx, 16.0)
+    let seg: u64 = 0
+    let mut_prev0 = ui.canvas.Pt.new(kx + 10.0, 16.0)
+    let mut_prev: ui.canvas.Pt = mut_prev0
+    while seg <= 12 {
+        let th = seg.to_f64() * 0.5235987756
+        let at = ui.canvas.Pt.new(kx + (10.0 * std.f64.cos(th)).to_f32(), 16.0 + (10.0 * std.f64.sin(th)).to_f32())
+        if seg > 0 {
+            c.tri_solid(center, mut_prev, at, knob, 0u32)
+        }
+        mut_prev = at
+        seg += 1
+    }
+    let ks = ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(30, 30, 30, 1.0) }
+    c.arc(center, 10.0, 0.0, 6.28319, ks)
+}
+
+fn paint_bulb(mut c: ui.canvas.Ctx, t: ui.Time, level: f32) {
+    let dim = ui.Color.srgb(70, 64, 54, 1.0)
+    let lit = ui.Color.srgb(255, 214, 120, 1.0)
+    let fill = ui.Color.mix_srgb(dim, lit, level)
+    let cx: f32 = 22.0
+    let cy: f32 = 19.0
+    if level > 0.05 {
+        let t_sec = t.ns.to_f64() / 1000000000.0
+        let flick = 0.9 + 0.1 * std.f64.sin(t_sec * 9.0)
+        let glow = ui.Color.srgb(255, 190, 90, (level.to_f64() * 0.35 * flick).to_f32())
+        let gs = ui.canvas.StrokeStyle { width: 5.0, ink: glow }
+        c.arc(ui.canvas.Pt.new(cx, cy), 14.0, 0.0, 6.28319, gs)
+    }
+    let seg: u64 = 0
+    let mut_prev0 = ui.canvas.Pt.new(cx + 10.0, cy)
+    let mut_prev: ui.canvas.Pt = mut_prev0
+    while seg <= 14 {
+        let th = seg.to_f64() * 0.4487989505
+        let at = ui.canvas.Pt.new(cx + (10.0 * std.f64.cos(th)).to_f32(), cy + (10.0 * std.f64.sin(th)).to_f32())
+        if seg > 0 {
+            c.tri_solid(ui.canvas.Pt.new(cx, cy), mut_prev, at, fill, 0u32)
+        }
+        mut_prev = at
+        seg += 1
+    }
+    let outline_ink = ui.Color.mix_srgb(ui.Color.srgb(110, 105, 95, 1.0), ui.Color.srgb(255, 230, 150, 1.0), level)
+    let os = ui.canvas.StrokeStyle { width: 2.0, ink: outline_ink }
+    c.arc(ui.canvas.Pt.new(cx, cy), 10.0, 0.0, 6.28319, os)
+    c.line(ui.canvas.Pt.new(cx - 4.5, cy + 9.0), ui.canvas.Pt.new(cx + 4.5, cy + 9.0), os)
+    c.line(ui.canvas.Pt.new(cx - 3.5, cy + 12.0), ui.canvas.Pt.new(cx + 3.5, cy + 12.0), os)
+    c.line(ui.canvas.Pt.new(cx, cy + 12.0), ui.canvas.Pt.new(cx, cy + 15.5), os)
+    if level > 0.45 {
+        let ray_len: f32 = 3.0 + level * 4.0
+        let ra: u64 = 0
+        while ra < 8 {
+            let th = ra.to_f64() * 0.7853981634 + 0.3926990817
+            let dx = std.f64.cos(th)
+            let dy = std.f64.sin(th)
+            let x1 = cx + (13.5 * dx).to_f32()
+            let y1 = cy + (13.5 * dy).to_f32()
+            let x2 = cx + ((13.5 + ray_len.to_f64()) * dx).to_f32()
+            let y2 = cy + ((13.5 + ray_len.to_f64()) * dy).to_f32()
+            c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x2, y2), os)
+            ra += 1
+        }
+    }
+}
+fn paint_toggle_icon(mut c: ui.canvas.Ctx, t: ui.Time, kind: u64, on: bool) {
+    let _unused_t = t
+    let ink: ui.Color = if on { ui.Color.srgb(255, 214, 120, 1.0) } else { ui.Color.srgb(125, 135, 145, 1.0) }
+    let st = ui.canvas.StrokeStyle { width: 2.2, ink }
+    if kind == 0 {
+        c.arc(ui.canvas.Pt.new(15.0, 15.0), 11.0, 0.0, 6.28319, st)
+        c.tri_solid(ui.canvas.Pt.new(12.0, 9.5), ui.canvas.Pt.new(12.0, 20.5), ui.canvas.Pt.new(21.0, 15.0), ink, 0u32)
+    } else if kind == 1 {
+        c.tri_solid(ui.canvas.Pt.new(6.0, 12.0), ui.canvas.Pt.new(6.0, 18.0), ui.canvas.Pt.new(11.0, 18.0), ink, 0u32)
+        c.tri_solid(ui.canvas.Pt.new(11.0, 12.0), ui.canvas.Pt.new(11.0, 18.0), ui.canvas.Pt.new(19.0, 7.0), ink, 0u32)
+        c.tri_solid(ui.canvas.Pt.new(11.0, 18.0), ui.canvas.Pt.new(19.0, 7.0), ui.canvas.Pt.new(19.0, 23.0), ink, 0u32)
+        if on {
+            c.arc(ui.canvas.Pt.new(20.0, 15.0), 4.0, -0.9, 0.9, st)
+            c.arc(ui.canvas.Pt.new(20.0, 15.0), 7.5, -0.9, 0.9, st)
+        } else {
+            c.line(ui.canvas.Pt.new(21.0, 11.0), ui.canvas.Pt.new(26.0, 19.0), st)
+            c.line(ui.canvas.Pt.new(26.0, 11.0), ui.canvas.Pt.new(21.0, 19.0), st)
+        }
+    } else {
+        c.line(ui.canvas.Pt.new(7.0, 10.0), ui.canvas.Pt.new(23.0, 10.0), st)
+        c.line(ui.canvas.Pt.new(7.0, 10.0), ui.canvas.Pt.new(7.0, 24.0), st)
+        c.line(ui.canvas.Pt.new(23.0, 10.0), ui.canvas.Pt.new(23.0, 24.0), st)
+        c.line(ui.canvas.Pt.new(7.0, 24.0), ui.canvas.Pt.new(23.0, 24.0), st)
+        c.line(ui.canvas.Pt.new(10.0, 7.0), ui.canvas.Pt.new(10.0, 12.0), st)
+        c.line(ui.canvas.Pt.new(20.0, 7.0), ui.canvas.Pt.new(20.0, 12.0), st)
+        let gx: u64 = 0
+        while gx < 3 {
+            let gy: u64 = 0
+            while gy < 2 {
+                let dx: f32 = (10.5 + gx.to_f64() * 5.0).to_f32()
+                let dy: f32 = (15.5 + gy.to_f64() * 5.0).to_f32()
+                c.line(ui.canvas.Pt.new(dx - 1.0, dy), ui.canvas.Pt.new(dx + 1.0, dy), st)
+                c.line(ui.canvas.Pt.new(dx, dy - 1.0), ui.canvas.Pt.new(dx, dy + 1.0), st)
+                gy += 1
+            }
+            gx += 1
+        }
+    }
+}
+
+fn icon_toggle(mut v: ui.View<Msg>, key: str, kind: u64, on: bool, move msg: Msg) {
+    let bezel = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(18, 18, 20, 1.0)),
+        border_w: 2.0,
+        border: .Some(ui.Color.srgb(0, 0, 0, 1.0)),
+        radius: 12.0,
+        corners: .Squircle,
+        pad: ui.Insets { left: 4.0, top: if on { 6.0 } else { 2.0 }, right: 4.0, bottom: if on { 2.0 } else { 6.0 }, specified: true },
+        shadow_blur: 6.0,
+        shadow_dy: 3.0,
+        shadow_alpha: 0.45
+    })
+    let face = v.style(ui.Style {
+        bg: .Some(if on { ui.Color.srgb(96, 32, 29, 1.0) } else { ui.Color.srgb(138, 44, 40, 1.0) }),
+        hover_bg: .Some(ui.Color.srgb(158, 56, 50, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(78, 24, 22, 1.0)),
+        border_w: 1.5,
+        border: .Some(ui.Color.srgb(52, 20, 17, 1.0)),
+        pressed_border: .Some(ui.Color.srgb(34, 12, 10, 1.0)),
+        radius: 9.0,
+        corners: .Squircle,
+        gradient: .Some(ui.Gradient { from: ui.Color.srgb(160, 60, 52, 1.0), to: ui.Color.srgb(104, 34, 30, 1.0), vertical: true }),
+        shadow_blur: if on { 1.0 } else { 4.0 },
+        shadow_dy: if on { 1.0 } else { 2.0 },
+        shadow_alpha: 0.5
+    })
+    v.col(key, ui.Box { w: .Fixed(46.0), style: bezel }) { mut v =>
+        v.stack("wrap", ui.Box { h: .Fixed(38.0) }) { mut v =>
+            v.button_box("b", "", .Fill, .Fixed(38.0), face, move msg)
+            v.row("r", ui.Box { h: .Fixed(38.0), gap: 0.0, align: .Center }) { mut v =>
+                v.space()
+                v.canvas("i", ui.Size { w: 30.0, h: 30.0 }, |mut c, t| { paint_toggle_icon(mut c, t, kind, on) })
+                v.space()
+            }
+        }
+    }
+}
+
+fn tip(mut v: ui.View<Msg>, key: str, label: str) {
+    let st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        bg: .Some(ui.Color.srgb(14, 18, 24, 0.97))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(96, 116, 138, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        shadow_blur: 6.0
+        shadow_dy: 2.0
+        shadow_alpha: 0.4
+    })
+    let tip_font = ui.Font.sized(11.5, ui.FACE_MEDIUM)
+    let tw: f32 = v.measure_text(label, tip_font)
+    let natural: f32 = tw + 20.0
+    let chip_w: f32 = if natural < 44.0 { 44.0 } else if natural > 200.0 { 200.0 } else { natural }
+    v.row(key, ui.Box { w: .Fixed(chip_w), h: .Hug, style: st }) { mut v =>
+        let lt = v.style(ui.Style { font: tip_font, color: .Some(ui.Color.srgb(220, 232, 244, 1.0)) })
+        v.text("label", label, lt)
+    }
+}
+
+fn tip_below(mut v: ui.View<Msg>, key: str, label: str, dy: f32) {
+    let ov = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col(key, ui.Box { gap: 0.0, style: ov }) { mut v =>
+        v.spacer("sp", .Fixed(0.0), .Fixed(dy))
+        tip(mut v, "chip", label)
+    }
+}
+
+fn push_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, w: f32, pressed: bool, disabled: bool) {
+    let bezel = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(18, 18, 20, 1.0)),
+        border_w: 2.0,
+        border: .Some(ui.Color.srgb(0, 0, 0, 1.0)),
+        radius: 14.0,
+        corners: .Squircle,
+        pad: ui.Insets { left: 4.0, top: if pressed { 6.0 } else { 2.0 }, right: 4.0, bottom: if pressed { 2.0 } else { 6.0 }, specified: true },
+        shadow_blur: 6.0,
+        shadow_dy: 3.0,
+        shadow_alpha: 0.45
+    })
+    let face = v.style(ui.Style {
+        bg: .Some(if pressed { ui.Color.srgb(96, 32, 29, 1.0) } else { ui.Color.srgb(138, 44, 40, 1.0) }),
+        hover_bg: .Some(ui.Color.srgb(158, 56, 50, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(78, 24, 22, 1.0)),
+        border_w: 1.5,
+        border: .Some(ui.Color.srgb(52, 20, 17, 1.0)),
+        pressed_border: .Some(ui.Color.srgb(34, 12, 10, 1.0)),
+        radius: 9.0,
+        corners: .Squircle,
+        gradient: .Some(ui.Gradient { from: ui.Color.srgb(160, 60, 52, 1.0), to: ui.Color.srgb(104, 34, 30, 1.0), vertical: true }),
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
+        color: .Some(ui.Color.srgb(232, 216, 198, 1.0)),
+        pressed_color: .Some(ui.Color.srgb(214, 192, 170, 1.0)),
+        text_align: .Some(.Center),
+        hover_color: .Some(ui.Color.srgb(240, 228, 210, 1.0)),
+        shadow_blur: if pressed { 1.0 } else { 4.0 },
+        shadow_dy: if pressed { 1.0 } else { 2.0 },
+        shadow_alpha: 0.5,
+        opacity: if disabled { 0.55 } else { 1.0 }
+    })
+    v.col(key, ui.Box { w: .Fixed(w), style: bezel }) { mut v =>
+        v.button_box("b", label, .Fill, .Fixed(38.0), face, move msg)
+    }
+}
+
+fn stat_block(mut v: ui.View<Msg>, key: str, label: str, value: str, unit: str, ls: ui.StyleId, vs: ui.StyleId, us: ui.StyleId) {
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        v.text("l", label, ls)
+        v.row("r", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+            v.text("v", value, vs)
+            v.text("u", unit, us)
+        }
+    }
+}
+
+fn short_model(id: str) -> str {
+    let parts = id.split("/")
+    let last = parts.get_cloned(parts.len() - 1) ?? id
+    if last.len() > 22 { "${last[0..22]}…" } else { last }
+}

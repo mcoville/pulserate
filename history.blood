@@ -1,0 +1,265 @@
+namespace pulserate
+
+fn draw_history(s: AppState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let plain = ui.StyleId.none()
+    let head = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(20.0) })
+    let mech = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(138, 44, 40, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(158, 56, 50, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(78, 24, 22, 1.0)),
+        border_w: 1.5,
+        border: .Some(ui.Color.srgb(52, 20, 17, 1.0)),
+        pressed_border: .Some(ui.Color.srgb(34, 12, 10, 1.0)),
+        radius: 9.0,
+        corners: .Squircle,
+        gradient: .Some(ui.Gradient { from: ui.Color.srgb(160, 60, 52, 1.0), to: ui.Color.srgb(104, 34, 30, 1.0), vertical: true }),
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+        color: .Some(ui.Color.srgb(232, 216, 198, 1.0)),
+        text_align: .Some(.Center),
+        shadow_blur: 4.0,
+        shadow_dy: 2.0,
+        shadow_alpha: 0.5
+    })
+    let qbadge_red = v.style(ui.Style { bg: .Some(ui.Color.srgb(170, 24, 24, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(90, 8, 8, 1.0)), radius: 6.0, corners: .Squircle })
+    let qbadge_grey = v.style(ui.Style { bg: .Some(ui.Color.srgb(52, 58, 66, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(30, 34, 40, 1.0)), radius: 6.0, corners: .Squircle })
+    let qbadge_text_h = v.style(ui.Style { color: .Some(ui.Color.srgb(232, 216, 198, 1.0)), font: ui.Font.sized(11.0, ui.FACE_MONO), text_align: .Some(.Center) })
+    let hist_header = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.srgb(120, 16, 20, 1.0), to: ui.Color.srgb(20, 12, 16, 1.0), vertical: true }), border_w: 1.5, border: .Some(ui.Color.srgb(90, 10, 14, 1.0)), radius: 14.0, corners: .Squircle, shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.5 })
+    let hist_title = v.style(ui.Style { font: ui.Font.sized(30.0, ui.FACE_BOLD), color: .Some(ui.Color.srgb(255, 244, 244, 1.0)), shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: 0.55 })
+    let hist_tag = v.style(ui.Style { color: .Some(ui.Color.srgb(255, 150, 150, 1.0)), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    let count_big = v.style(ui.Style { color: .Some(ui.Color.srgb(150, 255, 190, 1.0)), font: ui.Font.sized(30.0, ui.FACE_TABULAR_MONO) })
+    let count_lbl = v.style(ui.Style { color: .Some(ui.Color.srgb(120, 190, 150, 1.0)), font: ui.Font.sized(9.0, ui.FACE_MONO) })
+    let power_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(24, 10, 10, 1.0)), border_w: 1.5, border: .Some(ui.Color.srgb(120, 30, 30, 1.0)), radius: 10.0, corners: .Squircle, shadow_blur: 4.0, shadow_dy: 2.0, shadow_alpha: 0.5 })
+    let field_label = v.style(ui.Style { color: .Some(ui.Color.srgb(120, 200, 160, 1.0)), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD) })
+    let inset_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(13, 19, 25, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(44, 58, 70, 1.0)), radius: 8.0, corners: .Squircle })
+    let cal_panel = v.style(ui.Style { bg: .Some(ui.Color.srgb(13, 19, 25, 1.0)), border_w: 1.5, border: .Some(ui.Color.srgb(70, 90, 112, 1.0)), radius: 12.0, corners: .Squircle, shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.5 })
+    let cal_day = v.style(ui.Style { bg: .Some(ui.Color.srgb(24, 30, 36, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(52, 64, 78, 1.0)), radius: 7.0, corners: .Squircle, font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(ui.Color.srgb(200, 220, 240, 1.0)), text_align: .Some(.Center) })
+    let cal_today = v.style(ui.Style { bg: .Some(ui.Color.srgb(16, 40, 28, 1.0)), border_w: 1.5, border: .Some(ui.Color.srgb(40, 160, 90, 1.0)), radius: 7.0, corners: .Squircle, font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(ui.Color.srgb(170, 255, 200, 1.0)), text_align: .Some(.Center) })
+    let cal_sel = v.style(ui.Style { bg: .Some(ui.Color.srgb(138, 44, 40, 1.0)), border_w: 1.5, border: .Some(ui.Color.srgb(52, 20, 17, 1.0)), radius: 7.0, corners: .Squircle, font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(ui.Color.srgb(240, 228, 210, 1.0)), text_align: .Some(.Center) })
+    let cal_nav = v.style(ui.Style { bg: .Some(ui.Color.srgb(24, 30, 36, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(52, 64, 78, 1.0)), radius: 7.0, corners: .Squircle, font: ui.Font.sized(14.0, ui.FACE_BOLD), color: .Some(ui.Color.srgb(200, 220, 240, 1.0)), text_align: .Some(.Center) })
+    let cal_wd = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(120, 200, 160, 1.0)), text_align: .Some(.Center) })
+    let console_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(4, 10, 7, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(30, 90, 55, 1.0)), radius: 6.0, corners: .Squircle })
+    let console_text = v.style(ui.Style { color: .Some(ui.Color.srgb(120, 255, 170, 1.0)), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let cursor: str = if (s.samples.len() / 5) % 2 == 0 { "▊" } else { " " }
+    let matched: u64 = 0
+    for e in s.history {
+        if pulserate.bench.history_matches(e, s.f_model, s.f_server, s.f_date) {
+            matched += 1
+        }
+    }
+    let date_hdr: str = if s.sort_key == 0 { if s.sort_desc { "Date (ET) ▼" } else { "Date (ET) ▲" } } else { "Date (ET)" }
+    let pred_hdr: str = if s.sort_key == 1 { if s.sort_desc { "Pred tok/s ▼" } else { "Pred tok/s ▲" } } else { "Pred tok/s" }
+    let ttft_hdr: str = if s.sort_key == 2 { if s.sort_desc { "TTFT ms ▼" } else { "TTFT ms ▲" } } else { "TTFT ms" }
+    let fspec = ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: inset_style, font: .Some(ui.Font.sized(14.0, ui.FACE_TABULAR_MONO)) }
+    v.col("hroot", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.col("hheader", ui.Box { style: hist_header, pad: ui.Insets.all(16.0), gap: 12.0 }) { mut v =>
+            v.row("hhrow", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                v.canvas("hicon", ui.Size { w: 56.0, h: 44.0 }, |mut c, t| { paint_history_icon(mut c, t, 28.0, 22.0, 17.0) })
+                v.col("htitles", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("htitle", "RUN HISTORY", hist_title)
+                    v.text("hsub", "RECORDED BENCHMARK SESSIONS", hist_tag)
+                }
+                v.space()
+                v.col("hcount", ui.Box { gap: 0.0 }) { mut v =>
+                    v.text("hcountbig", "${matched}", count_big)
+                    v.text("hcountlbl", "OF ${s.history.len()} RUNS", count_lbl)
+                }
+                let hot_hpower = v.hover_within(v.scope_id().child("hpowerwrap"))
+                v.stack("hpowerwrap", ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center }) { mut v =>
+                    v.canvas_styled("hpower", ui.Size { w: 40.0, h: 40.0 }, power_style, |mut c, t| { paint_power(mut c, t) })
+                    v.on_click(.CloseHistory)
+                    if hot_hpower {
+                        tip_below(mut v, "tip-hpower", "Close", 44.0)
+                    }
+                }
+            }
+            v.row("filters", ui.Box { gap: 10.0, align: .End }) { mut v =>
+                v.col("ff-model", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text("l1", "MODEL CONTAINS", field_label)
+                    v.field("fmodel", "Model contains", s.f_model, fspec, { move t => .SetFModel(t) })
+                }
+                v.col("ff-server", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text("l2", "SERVER CONTAINS", field_label)
+                    v.field("fserver", "Server contains", s.f_server, fspec, { move t => .SetFServer(t) })
+                }
+                v.col("ff-date", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.text("l3", "DATE CONTAINS (E.G. DEC-26)", field_label)
+                    v.field("fdate", "Date contains (e.g. DEC-26)", s.f_date, fspec, { move t => .SetFDate(t) })
+                }
+                push_button(mut v, "clearf", "Clear filters", .ClearFilters, 150.0, false, false)
+            }
+            v.row("hexports", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.space()
+                push_button(mut v, "expjson", "Export JSON", .ExportJson, 165.0, false, false)
+                push_button(mut v, "expmd", "Export Markdown", .ExportMd, 195.0, false, false)
+                push_button(mut v, "expcsv", "Export CSV", .ExportCsv, 150.0, false, false)
+            }
+        }
+            v.col("hconsole", ui.Box { style: console_style, pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true } }) { mut v =>
+                v.text("hstatus", "> ${s.status} ${cursor}", console_text)
+            }
+            v.row("harchive", ui.Box { gap: 10.0, align: .End }) { mut v =>
+                v.space()
+                v.col("ff-archive", ui.Box { w: .Fixed(190.0), gap: 4.0 }) { mut v =>
+                    v.text("la", "ARCHIVE ON/AFTER", field_label)
+                    v.field("farchive", "Archive on/after", s.archive_date, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: inset_style, font: .Some(ui.Font.sized(14.0, ui.FACE_TABULAR_MONO)) }, { move t => .SetArchiveDate(t) })
+                }
+                let hot_cal = v.hover_within(v.scope_id().child("calwrap"))
+                v.stack("calwrap", ui.Box { w: .Fixed(46.0), h: .Fixed(52.0), align: .Center }) { mut v =>
+                    icon_toggle(mut v, "calbtn", 2, s.cal_open, .ToggleCalendar)
+                    if hot_cal {
+                        tip_below(mut v, "tip-cal", "Pick archive date", 52.0)
+                    }
+                }
+                push_button(mut v, "archive", "Archive…", .Archive, 150.0, false, false)
+            }
+            if s.cal_open {
+                v.row("calrow", ui.Box { gap: 0.0 }) { mut v =>
+                    v.space()
+                    v.col("calpanel", ui.Box { w: .Fixed(272.0), gap: 6.0, style: cal_panel, pad: ui.Insets.all(10.0) }) { mut v =>
+                        v.row("calhead", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.button_box("calprev", "<", .Fixed(34.0), .Fixed(30.0), cal_nav, .CalPrev)
+                            v.text("caltitle", "${pulserate.bench.month_title(s.cal_month)} ${s.cal_year}", cal_wd)
+                            v.space()
+                            v.button_box("calnext", ">", .Fixed(34.0), .Fixed(30.0), cal_nav, .CalNext)
+                        }
+                        v.row("calwdrow", ui.Box { gap: 4.0 }) { mut v =>
+                            let wds: Vec<str> = ["S", "M", "T", "W", "T", "F", "S"]
+                            let wn: u64 = 0
+                            while wn < 7 {
+                                v.col("calwd${wn}", ui.Box { w: .Fixed(34.0) }) { mut v =>
+                                    v.text("t", wds.get_cloned(wn) ?? "?", cal_wd)
+                                }
+                                wn += 1
+                            }
+                        }
+                        v.col("calgrid", ui.Box { gap: 4.0 }) { mut v =>
+                            let lead = pulserate.bench.weekday_sun0(s.cal_year, s.cal_month, 1)
+                            let dim = pulserate.bench.days_in_month(s.cal_year, s.cal_month)
+                            let (ty, tm, td) = pulserate.bench.civil_ymd(s.now_unix.to_i64(), s.tz_offset)
+                            let day: u64 = 1
+                            let wk: u64 = 0
+                            while wk < 6 {
+                                v.row("calweek${wk}", ui.Box { gap: 4.0 }) { mut v =>
+                                    let wd2: u64 = 0
+                                    while wd2 < 7 {
+                                        let cidx = wk * 7 + wd2
+                                        if cidx < lead {
+                                            v.col("calblank${wk}-${wd2}", ui.Box { w: .Fixed(34.0), h: .Fixed(30.0) }) { mut _v => }
+                                        } else if day <= dim {
+                                            let dnum: u64 = day
+                                            let is_sel: bool = pulserate.bench.format_ymd_short(s.cal_year, s.cal_month, dnum) == s.archive_date
+                                            let is_today: bool = ty == s.cal_year && tm == s.cal_month && td == dnum
+                                            let dst = if is_sel { cal_sel } else if is_today { cal_today } else { cal_day }
+                                            v.button_box("calday${wk}-${wd2}", "${dnum}", .Fixed(34.0), .Fixed(30.0), dst, .CalPick(dnum))
+                                            day += 1
+                                        } else {
+                                            v.col("caltail${wk}-${wd2}", ui.Box { w: .Fixed(34.0), h: .Fixed(30.0) }) { mut _v => }
+                                        }
+                                        wd2 += 1
+                                    }
+                                }
+                                wk += 1
+                            }
+                        }
+                    }
+                }
+            }
+        ui.kit.divider_h(mut v, "hdiv", .Dark)
+        v.scroll("hist-scroll", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+            v.grid("hist-grid", ui.Box { gap: 8.0 }, [ui.GridTrack.Fr { n: 150.0 }, ui.GridTrack.Fr { n: 135.0 }, ui.GridTrack.Fr { n: 85.0 }, ui.GridTrack.Fr { n: 65.0 }, ui.GridTrack.Fr { n: 75.0 }, ui.GridTrack.Fr { n: 55.0 }, ui.GridTrack.Fr { n: 65.0 }, ui.GridTrack.Fr { n: 70.0 }, ui.GridTrack.Fr { n: 100.0 }, ui.GridTrack.Fr { n: 85.0 }, ui.GridTrack.Fr { n: 110.0 }], { mut v =>
+                let cn: u64 = 0
+                v.text("cell${cn}", date_hdr, head)
+                v.on_click(.SortDate)
+                cn += 1
+                v.text("cell${cn}", "Server", head)
+                cn += 1
+                v.text("cell${cn}", "Model", head)
+                cn += 1
+                v.text("cell${cn}", "Quant", head)
+                cn += 1
+                v.text("cell${cn}", "Mode", head)
+                cn += 1
+                v.text("cell${cn}", "Runs", head)
+                cn += 1
+                v.text("cell${cn}", "Prompt", head)
+                cn += 1
+                v.text("cell${cn}", "Compl", head)
+                cn += 1
+                v.text("cell${cn}", pred_hdr, head)
+                v.on_click(.SortPred)
+                cn += 1
+                v.text("cell${cn}", ttft_hdr, head)
+                v.on_click(.SortTtft)
+                cn += 1
+                v.text("cell${cn}", "", head)
+                cn += 1
+                let order = pulserate.bench.sorted_indices(s.history, s.sort_key, s.sort_desc)
+                for idx in order {
+                    let e_opt = s.history.get_cloned(idx)
+                    if e_opt is .Some(e) {
+                        if pulserate.bench.history_matches(e, s.f_model, s.f_server, s.f_date) {
+                            let date_str = pulserate.bench.format_est(e.timestamp_unix.to_i64(), e.tz_offset_sec)
+                            let runs_str = if e.cancelled { "${e.sampled}/${e.runs_requested}!" } else { "${e.sampled}/${e.runs_requested}" }
+                            let mode_str: str = if e.kind == "prefill" { "pre·${e.mode}" } else if e.mode.is_empty() { "chat" } else { e.mode.clone() }
+                            v.text("cell${cn}", date_str, plain)
+                            cn += 1
+                            v.text("cell${cn}", "${e.server} ${e.server_version}", plain)
+                            cn += 1
+                            v.text("cell${cn}", e.model_id.clone(), plain)
+                            cn += 1
+                            v.col("qb${idx}", ui.Box { style: if e.quant == "unknown" { qbadge_grey } else { qbadge_red }, pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0, specified: true } }) { mut v =>
+                                v.text("t", if e.quant.is_empty() { "unknown" } else { e.quant.clone() }, qbadge_text_h)
+                            }
+                            cn += 1
+                            v.text("cell${cn}", mode_str, plain)
+                            cn += 1
+                            v.text("cell${cn}", runs_str, plain)
+                            cn += 1
+                            v.text("cell${cn}", "${e.prompt_tokens}", plain)
+                            cn += 1
+                            v.text("cell${cn}", "${e.completion_tokens}", plain)
+                            cn += 1
+                            v.text("cell${cn}", pulserate.bench.fmt1(e.median_predicted_tok_s), plain)
+                            cn += 1
+                            v.text("cell${cn}", pulserate.bench.fmt1(e.median_ttft_ms), plain)
+                            cn += 1
+                            v.row("copycell${idx}", ui.Box { gap: 6.0 }) { mut v =>
+                                let hot_copy = v.hover_within(v.scope_id().child("copywrap${idx}"))
+                                let hot_share = v.hover_within(v.scope_id().child("sharewrap${idx}"))
+                                v.stack("copywrap${idx}", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center }) { mut v =>
+                                    v.button_box("copy${idx}", "", .Fill, .Fixed(30.0), mech, .CopyRun(idx))
+                                    v.row("copyrow${idx}", ui.Box { gap: 0.0 }) { mut v =>
+                                        v.space()
+                                        v.canvas("copyicon${idx}", ui.Size { w: 30.0, h: 30.0 }, |mut c, t| { paint_copy_icon(mut c, t) })
+                                        v.on_click(.CopyRun(idx))
+                                        v.space()
+                                    }
+                                    if hot_copy {
+                                        tip_below(mut v, "tip-copy${idx}", "Copy run", 34.0)
+                                    }
+                                }
+                                v.stack("sharewrap${idx}", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center }) { mut v =>
+                                    v.button_box("share${idx}", "", .Fill, .Fixed(30.0), mech, .ShareRun(idx))
+                                    v.row("sharerow${idx}", ui.Box { gap: 0.0 }) { mut v =>
+                                        v.space()
+                                        v.canvas("shareicon${idx}", ui.Size { w: 30.0, h: 30.0 }, |mut c, t| { paint_share_icon(mut c, t) })
+                                        v.on_click(.ShareRun(idx))
+                                        v.space()
+                                    }
+                                    if hot_share {
+                                        tip_below(mut v, "tip-share${idx}", "Share", 34.0)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            if matched == 0 {
+                v.text("hempty", "No recorded runs match the current filters.", plain)
+            }
+        }
+    }
+}

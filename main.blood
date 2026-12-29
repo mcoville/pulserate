@@ -1,0 +1,904 @@
+namespace pulserate
+
+extern service WinBeep {
+    fn tone(freq: u32, ms: u32) -> bool = "Beep"
+}
+
+@derive(Copy, Eq) pub enum Win { Main, History }
+
+pub enum Msg {
+    SetBase(str),
+    SetRuns(str),
+    SetMaxTok(str),
+    Detect,
+    Run,
+    Cancel,
+    Poll,
+    CopyRun(u64),
+    ExportJson,
+    ExportMd,
+    SetNative(bool),
+    OpenHistory,
+    CloseHistory,
+    QuitApp,
+    SetFModel(str),
+    SetFServer(str),
+    SetFDate(str),
+    ClearFilters,
+    ToggleSweep,
+    ToggleDemo,
+    ToggleSound,
+    ToggleCalendar,
+    CalPrev,
+    CalNext,
+    CalPick(u64),
+    ToggleModels,
+    SelectModel(u64),
+    ShareRun(u64),
+    SetArchiveDate(str),
+    SortDate,
+    SortPred,
+    SortTtft,
+    Archive,
+    ExportCsv,
+    ResizedMain(ui.WindowInfo),
+    ResizedHistory(ui.WindowInfo)
+}
+
+pub struct AppState {
+    base: str = "http://127.0.0.1:9931"
+    runs_text: str = "5"
+    max_text: str = "256"
+    service: str = "unknown"
+    server_version: str = ""
+    model: str = ""
+    quant: str = ""
+    status: str = "Idle"
+    busy: bool = false
+    run_active: bool = false
+    native_mode: bool = true
+    sweep: bool = false
+    archive_date: str = "29-DEC-26"
+    cal_open: bool = false
+    cal_year: i64 = 2026
+    cal_month: u64 = 12
+    sort_key: u64 = 0
+    sort_desc: bool = true
+    show_history: bool = false
+    quit: bool = false
+    main_w: f32 = 780.0
+    main_h: f32 = 720.0
+    hist_w: f32 = 1120.0
+    hist_h: f32 = 640.0
+    f_model: str = ""
+    f_server: str = ""
+    f_date: str = ""
+    live_run: u64 = 0
+    live_events: u64 = 0
+    live_ttft_ms: f64 = 0.0
+    live_tok_s: f64 = 0.0
+    samples: Vec<f32> = []
+    charge: f32 = 0.0
+    charging: bool = false
+    warmup_ready: bool = false
+    ping_inflight: bool = false
+    ping_wait: u64 = 0
+    ping_fails: u64 = 0
+    server_alive: bool = true
+    flash: f32 = 0.0
+    tick: u64 = 0
+    demo: bool = false
+    sound: bool = false
+    beat_phase: f64 = 0.0
+    beat_rate: f64 = 0.5
+    beat_anchor_ns: u64 = 0
+    last_interact_tick: u64 = 0
+    show_models: bool = true
+    models: Vec<pulserate.bench.ModelChoice> = []
+    selected_model: str = ""
+    last_progress_ns: u64 = 0
+    code_blue_until_ns: u64 = 0
+    awaiting_token: bool = true
+    now_unix: u64 = 0
+    tz_offset: i64 = -18000
+    results: Vec<pulserate.bench.RunResult> = []
+    summary_line: str = ""
+    history: Vec<pulserate.bench.HistoryEntry> = []
+}
+
+fn shell(s: AppState, mut sh: ui.app.Shell<Win, Msg>) {
+    if !s.quit {
+        sh.window(.Main, "PulseRate", s.main_w, s.main_h)
+        sh.on_close(.QuitApp)
+        sh.on_change { info => .ResizedMain(info) }
+    }
+    if s.show_history && !s.quit {
+        sh.window(.History, "PulseRate History", s.hist_w, s.hist_h)
+        sh.on_close(.CloseHistory)
+        sh.on_change { info => .ResizedHistory(info) }
+    }
+    sh.every("tick", std.time.millis(100), .Poll)
+}
+
+
+fn draw_main(s: AppState, mut v: ui.View<Msg>) {
+    let vw = v.width()
+    let cw: f32 = std.num.max<f32>(vw - 48.0, 320.0)
+    let t = ui.Theme.dark()
+    let plain = ui.StyleId.none()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let monitor = v.style(ui.Style { bg: .Some(ui.Color.srgb(3, 16, 8, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(28, 110, 58, 1.0)), radius: 12.0, corners: .Squircle, clip_children: true })
+    let bignum = v.style(ui.Style { font: ui.Font.sized(44.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(150, 255, 190, 1.0)) })
+    let unit = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(120, 220, 160, 1.0)) })
+    let rlabel = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(90, 200, 130, 1.0)) })
+    let runs_n = std.num.parse_u64(s.runs_text) ?? 5u64
+    let frac0: f64 = if runs_n > 0 { s.results.len().to_f64() / runs_n.to_f64() } else { 0.0 }
+    let frac: f32 = std.num.min<f64>(frac0, 1.0).to_f32()
+    let last_opt: Option<pulserate.bench.RunResult> = if s.results.len() == 0 { .None } else { s.results.get_cloned(s.results.len() - 1) }
+    let pred_v: f64 = if s.busy { s.live_tok_s } else if last_opt is .Some(l) { l.predicted_per_second } else { 0.0 }
+    let prompt_v: f64 = if last_opt is .Some(l) { l.prompt_per_second } else { 0.0 }
+    let ttft_v: f64 = if s.busy { s.live_ttft_ms } else if last_opt is .Some(l) { l.ttft_ms } else { 0.0 }
+    let last_hist: Option<pulserate.bench.HistoryEntry> = if s.history.len() == 0 { .None } else { s.history.get_cloned(s.history.len() - 1) }
+    let mode_v: str = if s.busy || s.charging { if s.demo { "demo" } else if s.native_mode { "native" } else { "chat" } } else if last_hist is .Some(h) { if h.mode.is_empty() { "chat" } else { h.mode.clone() } } else { "-" }
+    let st_ink: ui.Color = if s.busy { ui.Color.srgb(90, 255, 160, 1.0) } else if s.status == "Done" { ui.Color.srgb(120, 220, 255, 1.0) } else if s.status.contains("failed") { ui.Color.srgb(255, 110, 110, 1.0) } else { t.muted }
+    let mode_disabled: bool = s.service == "basalt"
+    let mode_on = v.style(ui.Style { color: .Some(ui.Color.srgb(150, 255, 190, 1.0)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let mode_dim = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let dim_now: f32 = if !s.busy && !s.charging && s.tick > s.last_interact_tick + 600 { 0.55 } else { 0.0 }
+    let chip_off = v.style(ui.Style { bg: .Some(ui.Color.srgb(24, 30, 36, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(52, 64, 78, 1.0)), radius: 9.0, corners: .Squircle, font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(ui.Color.srgb(200, 220, 240, 1.0)), text_align: .Some(.Center) })
+    let chip_loaded = v.style(ui.Style { bg: .Some(ui.Color.srgb(16, 40, 28, 1.0)), border_w: 1.5, border: .Some(ui.Color.srgb(40, 160, 90, 1.0)), radius: 9.0, corners: .Squircle, font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(ui.Color.srgb(170, 255, 200, 1.0)), text_align: .Some(.Center) })
+    let chip_on = v.style(ui.Style { bg: .Some(ui.Color.srgb(138, 44, 40, 1.0)), hover_bg: .Some(ui.Color.srgb(158, 56, 50, 1.0)), pressed_bg: .Some(ui.Color.srgb(78, 24, 22, 1.0)), border_w: 1.5, border: .Some(ui.Color.srgb(52, 20, 17, 1.0)), pressed_border: .Some(ui.Color.srgb(34, 12, 10, 1.0)), radius: 9.0, corners: .Squircle, gradient: .Some(ui.Gradient { from: ui.Color.srgb(160, 60, 52, 1.0), to: ui.Color.srgb(104, 34, 30, 1.0), vertical: true }), font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(ui.Color.srgb(232, 216, 198, 1.0)), text_align: .Some(.Center), shadow_blur: 4.0, shadow_dy: 2.0, shadow_alpha: 0.5 })
+    let code_blue: bool = s.busy && !s.awaiting_token && s.live_events > 20 && std.perf.now_ns() < s.code_blue_until_ns
+    let qbadge_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(170, 24, 24, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(90, 8, 8, 1.0)), radius: 6.0, corners: .Squircle, shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.5 })
+    let qbadge_text = v.style(ui.Style { color: .Some(ui.Color.srgb(232, 216, 198, 1.0)), font: ui.Font.sized(12.0, ui.FACE_MONO), text_align: .Some(.Center) })
+    let alarm_on = v.style(ui.Style { bg: .Some(ui.Color.srgb(140, 10, 10, 1.0)), radius: 8.0, corners: .Squircle })
+    let alarm_off = v.style(ui.Style { bg: .Some(ui.Color.srgb(70, 8, 8, 1.0)), radius: 8.0, corners: .Squircle })
+    let alarm_text = v.style(ui.Style { color: .Some(ui.Color.srgb(232, 216, 198, 1.0)), font: ui.Font.sized(13.0, ui.FACE_BOLD) })
+    let bulb_level: f32 = if s.charging { s.charge } else if s.busy { 1.0 } else { 0.0 }
+    let charge_now: f32 = s.charge
+    let panel = v.style(ui.Style { bg: .Some(ui.Color.srgb(10, 14, 18, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(40, 60, 70, 1.0)), radius: 12.0, corners: .Squircle, pad: ui.Insets.all(14.0) })
+    let dot_style = v.style(ui.Style { color: .Some(st_ink), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let st_style = v.style(ui.Style { color: .Some(st_ink), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let chart_style = v.style(ui.Style { color: .Some(ui.Color.srgb(130, 190, 160, 1.0)), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let stat_label = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let stat_value = v.style(ui.Style { color: .Some(ui.Color.srgb(240, 248, 255, 1.0)), font: ui.Font.sized(30.0, ui.FACE_SEMIBOLD) })
+    let stat_unit = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let chip = v.style(ui.Style { bg: .Some(ui.Color.srgb(24, 30, 36, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(52, 64, 78, 1.0)), radius: 8.0, corners: .Squircle })
+    let chip_hot = v.style(ui.Style { bg: .Some(ui.Color.srgb(46, 16, 16, 1.0)), border_w: 1.5, border: .Some(ui.Color.srgb(210, 45, 45, 1.0)), radius: 8.0, corners: .Squircle })
+    let chip_text = v.style(ui.Style { color: .Some(ui.Color.srgb(215, 232, 255, 1.0)), font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO) })
+    let header_style = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.srgb(140, 18, 22, 1.0), to: ui.Color.srgb(24, 10, 14, 1.0), vertical: true }), border_w: 1.5, border: .Some(ui.Color.srgb(90, 10, 14, 1.0)), radius: 14.0, corners: .Squircle, shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.5 })
+    let title_big = v.style(ui.Style { font: ui.Font.sized(40.0, ui.FACE_BOLD), color: .Some(ui.Color.srgb(255, 244, 244, 1.0)), shadow_blur: 10.0, shadow_dy: 2.0, shadow_alpha: 0.55 })
+    let tag_style = v.style(ui.Style { color: .Some(ui.Color.srgb(255, 150, 150, 1.0)), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    let clock_style = v.style(ui.Style { color: .Some(ui.Color.srgb(150, 255, 190, 1.0)), font: ui.Font.sized(19.0, ui.FACE_TABULAR_MONO) })
+    let clock_label = v.style(ui.Style { color: .Some(ui.Color.srgb(120, 190, 150, 1.0)), font: ui.Font.sized(10.0, ui.FACE_MONO) })
+    let power_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(24, 10, 10, 1.0)), border_w: 1.5, border: .Some(ui.Color.srgb(120, 30, 30, 1.0)), radius: 10.0, corners: .Squircle, shadow_blur: 4.0, shadow_dy: 2.0, shadow_alpha: 0.5 })
+    let field_label = v.style(ui.Style { color: .Some(ui.Color.srgb(120, 200, 160, 1.0)), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD) })
+    let inset_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(13, 19, 25, 1.0)), border_w: 1.0, border: .Some(ui.Color.srgb(44, 58, 70, 1.0)), radius: 8.0, corners: .Squircle })
+    let hist_bezel = v.style(ui.Style { bg: .Some(ui.Color.srgb(18, 18, 20, 1.0)), border_w: 2.0, border: .Some(ui.Color.srgb(0, 0, 0, 1.0)), radius: 14.0, corners: .Squircle, pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 6.0, specified: true }, shadow_blur: 6.0, shadow_dy: 3.0, shadow_alpha: 0.45 })
+    let lcd_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(6, 12, 8, 1.0)), border_w: 1.5, border: .Some(ui.Color.srgb(0, 0, 0, 1.0)), radius: 10.0, corners: .Squircle, shadow_blur: 3.0, shadow_dy: 2.0, shadow_alpha: 0.5 })
+    let lcd_num = v.style(ui.Style { color: .Some(ui.Color.srgb(120, 255, 170, 1.0)), font: ui.Font.sized(20.0, ui.FACE_TABULAR_MONO), text_align: .Some(.Center) })
+    let lcd_label = v.style(ui.Style { color: .Some(ui.Color.srgb(90, 140, 110, 1.0)), font: ui.Font.sized(8.0, ui.FACE_MONO), text_align: .Some(.Center) })
+    let dots: str = ""
+    let dot_n = (s.samples.len() % 3) + 1
+    let di: u64 = 0
+    while di < dot_n {
+        dots.push(".")
+        di += 1
+    }
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
+        v.key(.Space, ui.Mods {}, .Run)
+        v.col("header", ui.Box { style: header_style, pad: ui.Insets.all(16.0), gap: 6.0 }) { mut v =>
+            v.row("hrow", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                v.canvas("hheart", ui.Size { w: 64.0, h: 48.0 }, |mut c, t| { paint_heart(mut c, t, s.beat_phase, s.beat_rate, s.beat_anchor_ns) })
+                v.col("htitles", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("title", "PULSERATE", title_big)
+                    v.text("subtitle", "TOKEN SPEED MONITOR · WRITTEN IN BLOOD", tag_style)
+                }
+                v.space()
+                v.col("hclock", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("htime", pulserate.bench.format_est(s.now_unix.to_i64(), s.tz_offset), clock_style)
+                    v.text("hzone", "EASTERN · LIVE", clock_label)
+                }
+                let hot_power = v.hover_within(v.scope_id().child("powerwrap"))
+                v.stack("powerwrap", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center }) { mut v =>
+                    v.canvas_styled("power", ui.Size { w: 40.0, h: 40.0 }, power_style, |mut c, t| { paint_power(mut c, t) })
+                    v.on_click(.QuitApp)
+                    if hot_power {
+                        tip_below(mut v, "tip-power", "Quit", 44.0)
+                    }
+                }
+            }
+        }
+        v.stack("monitor", ui.Box { h: .Fixed(150.0), style: monitor }) { mut v =>
+            v.row("ecghalves", ui.Box { gap: 0.0 }) { mut v =>
+                v.canvas_styled("ecg-l", ui.Size { w: cw / 2.0, h: 150.0 }, ui.StyleId.none(), |mut c, t| { paint_monitor(s.samples, s.live_tok_s, s.beat_phase, s.beat_rate, s.beat_anchor_ns, 0.0, cw / 2.0, cw, charge_now, s.flash, code_blue, dim_now, false, mut c, t) })
+                v.canvas_styled("ecg-r", ui.Size { w: cw - cw / 2.0, h: 150.0 }, ui.StyleId.none(), |mut c, t| { paint_monitor(s.samples, s.live_tok_s, s.beat_phase, s.beat_rate, s.beat_anchor_ns, cw / 2.0, cw - cw / 2.0, cw, charge_now, s.flash, code_blue, dim_now, true, mut c, t) })
+            }
+            v.col("readout", ui.Box { pad: ui.Insets.all(14.0), gap: 2.0 }) { mut v =>
+                v.text("rlabel", "TOKEN RATE", rlabel)
+                v.row("rnum", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("rval", "${s.live_tok_s.to_u64()}", bignum)
+                    v.text("runit", "tok/s", unit)
+                }
+            }
+        }
+        v.row("fields-row", ui.Box { gap: 12.0, align: .End }) { mut v =>
+            v.col("f-base", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("lb", "SERVER URL", field_label)
+                v.field("base", "Server URL", s.base, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: inset_style, font: .Some(ui.Font.sized(14.0, ui.FACE_TABULAR_MONO)) }, { move t => .SetBase(t) })
+            }
+            v.col("f-runs", ui.Box { w: .Fixed(110.0), gap: 4.0 }) { mut v =>
+                v.text("lr", "RUNS", field_label)
+                v.field("runs", "Runs", s.runs_text, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: inset_style, font: .Some(ui.Font.sized(14.0, ui.FACE_TABULAR_MONO)) }, { move t => .SetRuns(t) })
+            }
+            v.col("f-max", ui.Box { w: .Fixed(140.0), gap: 4.0 }) { mut v =>
+                v.text("lm", "MAX TOKENS", field_label)
+                v.field("maxtok", "Max tokens", s.max_text, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: inset_style, font: .Some(ui.Font.sized(14.0, ui.FACE_TABULAR_MONO)) }, { move t => .SetMaxTok(t) })
+            }
+        }
+        v.row("mode-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.text("mode-chat-lbl", "CHAT", if mode_disabled { mode_dim } else if s.native_mode { stat_label } else { mode_on })
+            v.on_click(.SetNative(false))
+            let hot_mode = v.hover_within(v.scope_id().child("modewrap"))
+            v.stack("modewrap", ui.Box { w: .Fixed(64.0), h: .Fixed(32.0), align: .Center }) { mut v =>
+                v.canvas("modeswitch", ui.Size { w: 64.0, h: 32.0 }, |mut c, t| { paint_switch(mut c, t, s.native_mode && !mode_disabled, mode_disabled) })
+                v.on_click(.SetNative(!s.native_mode))
+                if hot_mode {
+                    tip_below(mut v, "tip-mode", "Chat vs Native endpoint", 36.0)
+                }
+            }
+            v.text("mode-native-lbl", "NATIVE", if mode_disabled { mode_dim } else if s.native_mode { mode_on } else { stat_label })
+            v.on_click(.SetNative(true))
+            v.text("sweep-lbl", "SWEEP", if s.sweep { mode_on } else { stat_label })
+            v.on_click(.ToggleSweep)
+            let hot_sweep = v.hover_within(v.scope_id().child("sweepwrap"))
+            v.stack("sweepwrap", ui.Box { w: .Fixed(64.0), h: .Fixed(32.0), align: .Center }) { mut v =>
+                v.canvas("sweepswitch", ui.Size { w: 64.0, h: 32.0 }, |mut c, t| { paint_switch(mut c, t, s.sweep, false) })
+                v.on_click(.ToggleSweep)
+                if hot_sweep {
+                    tip_below(mut v, "tip-sweep", "Prefill sweep: 256/1024/4096", 36.0)
+                }
+            }
+            v.space()
+            let hot_demo = v.hover_within(v.scope_id().child("demowrap"))
+            v.stack("demowrap", ui.Box { w: .Fixed(46.0), h: .Fixed(52.0), align: .Center }) { mut v =>
+                icon_toggle(mut v, "demo", 0, s.demo, .ToggleDemo)
+                if hot_demo {
+                    tip_below(mut v, "tip-demo", if s.demo { "Demo ON (synthetic)" } else { "Demo (synthetic)" }, 52.0)
+                }
+            }
+            let hot_sound = v.hover_within(v.scope_id().child("soundwrap"))
+            v.stack("soundwrap", ui.Box { w: .Fixed(46.0), h: .Fixed(52.0), align: .Center }) { mut v =>
+                icon_toggle(mut v, "sound", 1, s.sound, .ToggleSound)
+                if hot_sound {
+                    tip_below(mut v, "tip-sound", if s.sound { "Beep ON" } else { "Beep OFF" }, 52.0)
+                }
+            }
+
+        }
+        if s.models.len() > 1 {
+            v.row("models-head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text("models-lbl", "MODELS (${s.models.len()})", stat_label)
+                push_button(mut v, "picktoggle", if s.show_models { "Hide" } else { "Show" }, .ToggleModels, 90.0, s.show_models, false)
+                v.text("pick-hint", "click a model to measure it · ● loaded", muted)
+            }
+            if s.show_models {
+                v.scroll("model-scroll", ui.Box { h: .Fixed(118.0) }) { mut v =>
+                    let mi: u64 = 0
+                    while mi < s.models.len() {
+                        v.row("mrow${mi}", ui.Box { gap: 8.0 }) { mut v =>
+                            let k: u64 = 0
+                            while k < 3 {
+                                let idx = mi + k
+                                if idx < s.models.len() {
+                                    let m_opt = s.models.get_cloned(idx)
+                                    if m_opt is .Some(m) {
+                                        let lbl: str = if m.loaded { "● ${short_model(m.id)}" } else { short_model(m.id) }
+                                        let chip_style = if s.selected_model == m.id { chip_on } else if m.loaded { chip_loaded } else { chip_off }
+                                        v.button_box("model${idx}", lbl, .Fill, .Fixed(34.0), chip_style, .SelectModel(idx))
+                                    }
+                                }
+                                k += 1
+                            }
+                        }
+                        mi += 3
+                    }
+                }
+            }
+        }
+        v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+            push_button(mut v, "detect", "Detect server", .Detect, 150.0, false, s.busy)
+            push_button(mut v, "run", "Run", .Run, 130.0, s.busy || s.charging, s.busy)
+            let hot_bulb = v.hover_within(v.scope_id().child("bulbwrap"))
+            v.stack("bulbwrap", ui.Box { w: .Fixed(44.0), h: .Fixed(44.0), align: .Center }) { mut v =>
+                v.canvas("bulb", ui.Size { w: 44.0, h: 44.0 }, |mut c, t| { paint_bulb(mut c, t, bulb_level) })
+                v.on_click(.Run)
+                if hot_bulb {
+                    tip_below(mut v, "tip-bulb", "Charge lamp — click to charge & run", 48.0)
+                }
+            }
+            push_button(mut v, "cancel", "Cancel", .Cancel, 115.0, s.busy, !s.busy)
+            let hot_hist = v.hover_within(v.scope_id().child("histwrap"))
+            v.stack("histwrap", ui.Box { w: .Fixed(150.0), h: .Fixed(52.0), align: .Center }) { mut v =>
+                v.col("histbtn", ui.Box { w: .Fixed(150.0), style: hist_bezel }) { mut v =>
+                    v.row("histrow", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.canvas("histicon", ui.Size { w: 34.0, h: 34.0 }, |mut c, t| { paint_history_icon(mut c, t, 17.0, 17.0, 11.0) })
+                        v.col("counter", ui.Box { style: lcd_style, pad: ui.Insets.all(6.0), gap: 0.0 }) { mut v =>
+                            v.text("count", "${s.history.len()}", lcd_num)
+                            v.text("count-lbl", "RUNS", lcd_label)
+                        }
+                    }
+                }
+                v.on_click(.OpenHistory)
+                if hot_hist {
+                    tip_below(mut v, "tip-hist", "Open run history", 52.0)
+                }
+            }
+        }
+        ui.kit.progress_bar(mut v, "bar", frac, 0.0, .Dark)
+        v.col("vitals", ui.Box { style: panel, gap: 10.0 }) { mut v =>
+            if code_blue {
+                v.col("alarm", ui.Box { style: if (s.tick / 10) % 2 == 0 { alarm_on } else { alarm_off }, pad: ui.Insets.all(8.0) }) { mut v =>
+                    v.text("alarmt", "CODE BLUE — TOKEN FLOW STALLED · press Cancel", alarm_text)
+                }
+            }
+            v.row("vstatus", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("sdot", "●", dot_style)
+                v.text("status", "${s.status}", st_style)
+                v.text("chart", "CHART ${s.service} ${s.server_version} · ${s.model} · ${s.base}", chart_style)
+                if !s.quant.is_empty() {
+                    v.col("qbadge", ui.Box { w: .Hug, style: qbadge_style, pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0, specified: true } }) { mut v =>
+                        v.text("qt", s.quant, qbadge_text)
+                    }
+                }
+            }
+            v.row("stats", ui.Box { gap: 28.0 }) { mut v =>
+                stat_block(mut v, "st-pred", "PREDICTED", pulserate.bench.fmt1(pred_v), "tok/s", stat_label, stat_value, stat_unit)
+                stat_block(mut v, "st-prompt", "PROMPT", pulserate.bench.fmt1(prompt_v), "tok/s", stat_label, stat_value, stat_unit)
+                stat_block(mut v, "st-ttft", "TTFT", pulserate.bench.fmt1(ttft_v), "ms", stat_label, stat_value, stat_unit)
+                stat_block(mut v, "st-mode", "MODE", mode_v, "", stat_label, stat_value, stat_unit)
+            }
+            v.row("chips", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("chips-lbl", "RUNS", stat_label)
+                if s.results.is_empty() {
+                    v.text("nochips", "no runs yet this session", muted)
+                }
+                let ci: u64 = 0
+                for r in s.results {
+                    let latest = ci == s.results.len() - 1
+                    v.col("chip${ci}", ui.Box { style: if latest { chip_hot } else { chip }, pad: ui.Insets.all(6.0) }) { mut v =>
+                        v.text("t", "R${ci + 1} ${pulserate.bench.fmt1(r.predicted_per_second)}", chip_text)
+                    }
+                    ci += 1
+                }
+            }
+            if s.busy && s.live_run > 0 {
+                v.text("live", "run ${s.live_run} · ${s.live_events} tok · ttft ${pulserate.bench.fmt1(s.live_ttft_ms)} ms ${dots}", plain)
+            }
+            if !s.summary_line.is_empty() {
+                v.text("summary", s.summary_line, chart_style)
+            }
+        }
+        v.text("hint", "Counting prompt, streamed. Server timings are authoritative; live tok/s is client-side.", muted)
+    }
+}
+
+fn draw_win(w: Win, s: AppState, mut v: ui.View<Msg>) {
+    match w {
+        .Main => draw_main(s, mut v)
+        .History => draw_history(s, mut v)
+    }
+}
+
+fn begin_run(mut s: AppState, ctl_sink: std.sync.Sink<pulserate.bench.Control>, ui_flag: std.sync.Shared<std.sync.Atomic<u64>>, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    let runs_p = std.num.parse_u64(s.runs_text) ?? 5u64
+    let runs_n: u64 = if runs_p == 0 { 1 } else { runs_p }
+    let max_p = std.num.parse_u64(s.max_text) ?? 256u64
+    let max_n: u64 = if max_p == 0 { 256 } else { max_p }
+    s.busy = true
+    s.run_active = true
+    s.results.clear()
+    s.summary_line = ""
+    s.live_run = 0
+    s.live_events = 0
+    s.awaiting_token = true
+    s.last_progress_ns = std.perf.now_ns()
+    pulserate.bench.flag_set(ui_flag, 0)
+    s.status = "Running..."
+    let wall_ns = std.time.wall_ns()
+    let started_unix: u64 = if wall_ns > 0 { (wall_ns / 1000000000).to_u64() } else { 0 }
+    let started_at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let started_tz: i64 = try { std.sys.Clock.zone_offset(std.sys.Clock.wall())? } catch { std.sys.IoError { .. } => -18000 }
+    let _sent = ctl_sink.try_send(move pulserate.bench.Control.Start { base: s.base.clone(), runs: runs_n, max_tokens: max_n, started_at, started_unix, started_tz, use_native: s.native_mode, sweep: s.sweep, demo: s.demo, model_override: s.selected_model.clone() })
+    cmds.after(std.time.millis(50), .Poll)
+}
+
+fn apply_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>, ev: std.sync.Channel<pulserate.bench.BenchEvent>, ctl_sink: std.sync.Sink<pulserate.bench.Control>, ui_flag: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, WinBeep } {
+    if msg is .Poll { } else { s.last_interact_tick = s.tick }
+    match move msg {
+        .SetBase(t) => {
+            if t != s.base {
+                s.base = t
+                s.service = ""
+                s.model = ""
+                s.server_version = ""
+                s.quant = ""
+                s.models = []
+                s.selected_model = ""
+                s.ping_fails = 0
+                s.ping_wait = 0
+                s.ping_inflight = false
+                s.server_alive = true
+            }
+        }
+        .SetRuns(t) => s.runs_text = t
+        .SetMaxTok(t) => s.max_text = t
+        .SetFModel(t) => s.f_model = t
+        .SetFServer(t) => s.f_server = t
+        .SetFDate(t) => s.f_date = t
+        .SetNative(v) => {
+            if s.service != "basalt" {
+                s.native_mode = v
+            }
+        }
+        .ToggleSweep => s.sweep = !s.sweep
+        .ClearFilters => {
+            s.f_model = ""
+            s.f_server = ""
+            s.f_date = ""
+        }
+        .ResizedMain(info) => {
+            if info.w > 200.0 && info.h > 200.0 {
+                s.main_w = info.w
+                s.main_h = info.h
+            }
+        }
+        .ResizedHistory(info) => {
+            if info.w > 200.0 && info.h > 200.0 {
+                s.hist_w = info.w
+                s.hist_h = info.h
+            }
+        }
+        .OpenHistory => s.show_history = true
+        .CloseHistory => {
+            let _saved: bool = try { pulserate.bench.save_window_sizes(s.main_w, s.main_h, s.hist_w, s.hist_h)?; true } catch { std.sys.IoError { .. } => false }
+            s.show_history = false
+        }
+        .QuitApp => {
+            let _saved: bool = try { pulserate.bench.save_window_sizes(s.main_w, s.main_h, s.hist_w, s.hist_h)?; true } catch { std.sys.IoError { .. } => false }
+            s.quit = true
+            s.show_history = false
+            s.status = "Quitting..."
+            cmds.quit()
+        }
+        .Detect => {
+            if !s.busy {
+                s.busy = true
+                s.status = "Detecting..."
+                let _sent = ctl_sink.try_send(move pulserate.bench.Control.Detect { base: s.base.clone() })
+                cmds.after(std.time.millis(50), .Poll)
+            }
+        }
+        .Run => {
+            if s.charging {
+                s.charging = false
+                s.charge = 0.0
+                s.warmup_ready = false
+                pulserate.bench.flag_set(ui_flag, 1)
+                s.status = "Charge aborted"
+            } else if !s.busy {
+                s.charging = true
+                s.charge = 0.0
+                s.warmup_ready = false
+                s.status = "Charging — warming up server..."
+                let _sentw = ctl_sink.try_send(move pulserate.bench.Control.Warmup { base: s.base.clone(), use_native: s.native_mode, demo: s.demo, model_override: s.selected_model.clone() })
+            }
+        }
+        .Cancel => {
+            if s.charging {
+                s.charging = false
+                s.charge = 0.0
+                s.warmup_ready = false
+                pulserate.bench.flag_set(ui_flag, 1)
+                s.status = "Charge aborted"
+            } else {
+                pulserate.bench.flag_set(ui_flag, 1)
+                let _sent = ctl_sink.try_send(move pulserate.bench.Control.Cancel)
+                if s.busy {
+                    s.status = "Cancelling..."
+                }
+            }
+        }
+        .CopyRun(idx) => {
+            let e_opt = s.history.get_cloned(idx)
+            if e_opt is .Some(e) {
+                let text = pulserate.bench.format_entry_markdown(e)
+                let ok = pulserate.bench.copy_to_clipboard(text)
+                s.status = if ok { "Copied run to clipboard" } else { "Copy failed" }
+            }
+        }
+        .ExportJson => {
+            let enow = std.time.wall_ns()
+            let estamp: u64 = if enow > 0 { (enow / 1000000000).to_u64() } else { 0 }
+            let res = pulserate.bench.write_export_json(s.history, estamp)
+            if res is .Some(path) {
+                s.status = "Exported: $path"
+            } else {
+                s.status = "Export failed"
+            }
+        }
+        .ExportMd => {
+            let enow = std.time.wall_ns()
+            let estamp: u64 = if enow > 0 { (enow / 1000000000).to_u64() } else { 0 }
+            let res = pulserate.bench.write_export_md(s.history, estamp)
+            if res is .Some(path) {
+                s.status = "Exported: $path"
+            } else {
+                s.status = "Export failed"
+            }
+        }
+        .SortDate => {
+            if s.sort_key == 0 {
+                s.sort_desc = !s.sort_desc
+            } else {
+                s.sort_key = 0
+                s.sort_desc = true
+            }
+        }
+        .SortPred => {
+            if s.sort_key == 1 {
+                s.sort_desc = !s.sort_desc
+            } else {
+                s.sort_key = 1
+                s.sort_desc = true
+            }
+        }
+        .SortTtft => {
+            if s.sort_key == 2 {
+                s.sort_desc = !s.sort_desc
+            } else {
+                s.sort_key = 2
+                s.sort_desc = true
+            }
+        }
+        .SetArchiveDate(t) => s.archive_date = t
+        .ExportCsv => {
+            let enow = std.time.wall_ns()
+            let estamp: u64 = if enow > 0 { (enow / 1000000000).to_u64() } else { 0 }
+            let res = pulserate.bench.write_export_csv(s.history, estamp)
+            if res is .Some(path) {
+                s.status = "Exported: $path"
+            } else {
+                s.status = "Export failed"
+            }
+        }
+        .Archive => {
+            let thr_opt = pulserate.bench.parse_archive_date(s.archive_date, s.tz_offset)
+            if thr_opt is .Some(thr) {
+                if thr < 0 {
+                    s.status = "Archive date out of range"
+                } else {
+                    let (kept, archived) = pulserate.bench.partition_history(s.history, thr.to_u64())
+                    let n_old = archived.len()
+                    if n_old == 0 {
+                        s.status = "Archive: no runs on/after ${s.archive_date}"
+                    } else {
+                        let enow2 = std.time.wall_ns()
+                        let estamp2: u64 = if enow2 > 0 { (enow2 / 1000000000).to_u64() } else { 0 }
+                        let res = pulserate.bench.write_archive_csv(archived, estamp2)
+                        if res is .Some(path) {
+                            let wrote: bool = try { pulserate.bench.rewrite_history(kept)?; true } catch { std.sys.IoError { .. } => false }
+                            if wrote {
+                                s.history = kept
+                                s.status = "Archived ${n_old} runs to $path"
+                            } else {
+                                s.status = "Archive CSV written but history rewrite failed: $path"
+                            }
+                        } else {
+                            s.status = "Archive failed: could not write CSV"
+                        }
+                    }
+                }
+            } else {
+                s.status = "Archive date not recognised — use 29-DEC-26 or 2026-12-29"
+            }
+        }
+        .ToggleCalendar => {
+            if !s.cal_open {
+                let (cy, cm, _cd) = pulserate.bench.civil_ymd(s.now_unix.to_i64(), s.tz_offset)
+                s.cal_year = cy
+                s.cal_month = cm
+            }
+            s.cal_open = !s.cal_open
+        }
+        .CalPrev => {
+            if s.cal_month <= 1 {
+                s.cal_month = 12
+                s.cal_year -= 1
+            } else {
+                s.cal_month -= 1
+            }
+        }
+        .CalNext => {
+            if s.cal_month >= 12 {
+                s.cal_month = 1
+                s.cal_year += 1
+            } else {
+                s.cal_month += 1
+            }
+        }
+        .CalPick(day) => {
+            s.archive_date = pulserate.bench.format_ymd_short(s.cal_year, s.cal_month, day)
+            s.cal_open = false
+        }
+        .ToggleDemo => s.demo = !s.demo
+        .ToggleSound => s.sound = !s.sound
+        .ToggleModels => s.show_models = !s.show_models
+        .SelectModel(idx) => {
+            let m_opt = s.models.get_cloned(idx)
+            if m_opt is .Some(m) {
+                s.selected_model = if s.selected_model == m.id { "" } else { m.id }
+            }
+        }
+        .ShareRun(idx) => {
+            let e_opt = s.history.get_cloned(idx)
+            if e_opt is .Some(e) {
+                let enow = std.time.wall_ns()
+                let estamp: u64 = if enow > 0 { (enow / 1000000000).to_u64() } else { 0 }
+                let res = pulserate.bench.write_share_card(e, estamp)
+                if res is .Some(path) {
+                    s.status = "Exported: $path"
+                } else {
+                    s.status = "Export failed"
+                }
+            }
+        }
+        .Poll => {
+            let wn = std.time.wall_ns()
+            if wn > 0 {
+                s.now_unix = (wn / 1000000000).to_u64()
+            }
+            let tz_new: i64 = try { std.sys.Clock.zone_offset(std.sys.Clock.wall())? } catch { std.sys.IoError { .. } => s.tz_offset }
+            s.tz_offset = tz_new
+            s.tick += 1
+            if !s.busy && !s.charging && !s.demo && !s.service.is_empty() && !s.ping_inflight && !s.base.is_empty() {
+                if s.ping_wait > 0 {
+                    s.ping_wait -= 1
+                } else {
+                    s.ping_inflight = true
+                    let _sentp = ctl_sink.try_send(move pulserate.bench.Control.Ping { base: s.base.clone() })
+                }
+            }
+            let now_ns = std.perf.now_ns()
+            if s.busy && !s.awaiting_token && s.live_events > 20 && now_ns > s.last_progress_ns + 5000000000 {
+                s.code_blue_until_ns = now_ns + 3000000000
+            }
+            if s.charging {
+                if s.warmup_ready {
+                    s.charge += 0.08
+                    s.status = "Charging defibrillator..."
+                    if s.charge >= 1.0 {
+                        s.charging = false
+                        s.charge = 0.0
+                        s.flash = 1.0
+                        begin_run(mut s, ctl_sink, ui_flag, mut cmds)
+                    }
+                } else {
+                    s.status = "Charging — warming up server..."
+                    if s.charge < 0.85 {
+                        s.charge += 0.08
+                        if s.charge > 0.85 {
+                            s.charge = 0.85
+                        }
+                    }
+                }
+            }
+            let drained: u64 = 0
+            loop {
+                if drained >= 500 {
+                    break
+                }
+                let ev_opt: Option<pulserate.bench.BenchEvent> = match ev.try_recv() {
+                    .Ok(e) => .Some(move e)
+                    .Err(_) => .None
+                }
+                if ev_opt is .Some(e) {
+                    drained += 1
+                    match move e {
+                        .ModelsList { models } => {
+                            s.models = models
+                            let keep: bool = false
+                            for m in s.models {
+                                if m.id == s.selected_model {
+                                    keep = true
+                                }
+                            }
+                            if !keep {
+                                s.selected_model = ""
+                            }
+                        }
+                        .PingResult { base, ok } => {
+                            if base == s.base {
+                                s.ping_inflight = false
+                                s.ping_wait = 30
+                                if ok {
+                                    s.ping_fails = 0
+                                    if !s.server_alive {
+                                        s.server_alive = true
+                                        s.status = "Server back — re-detecting..."
+                                        s.busy = true
+                                        let _sentd = ctl_sink.try_send(move pulserate.bench.Control.Detect { base: s.base.clone() })
+                                        cmds.after(std.time.millis(50), .Poll)
+                                    }
+                                } else {
+                                    s.ping_fails += 1
+                                    if s.server_alive && s.ping_fails >= 2 {
+                                        s.server_alive = false
+                                        s.status = "Server lost — connection failed (is it still running?)"
+                                    }
+                                }
+                            }
+                        }
+                        .WarmupReady { ok } => {
+                            if ok {
+                                s.warmup_ready = true
+                            } else if s.charging {
+                                s.charging = false
+                                s.charge = 0.0
+                                s.warmup_ready = false
+                                s.server_alive = false
+                                s.ping_fails = 2
+                                s.status = "Server not responding — warmup failed, charge aborted"
+                            }
+                        }
+                        .Detected { service, model, server_version, quant, .. } => {
+                            s.service = service
+                            s.model = model
+                            s.server_version = server_version
+                            s.quant = quant
+                            s.status = "Detected"
+                            s.busy = false
+                        }
+                        .DetectFailed => {
+                            s.status = "Detect failed — check URL and server"
+                            s.busy = false
+                        }
+                        .Progress { run_idx, events, ttft_ms, live_tok_s } => {
+                            if run_idx == 0 {
+                                s.awaiting_token = true
+                            } else {
+                                s.awaiting_token = false
+                                s.last_progress_ns = std.perf.now_ns()
+                            }
+                            s.live_run = run_idx
+                            s.live_events = events
+                            s.live_ttft_ms = ttft_ms
+                            s.live_tok_s = live_tok_s
+                        }
+                        .RunDone { result } => {
+                            s.awaiting_token = true
+                            s.results.push(result)
+                        }
+                        .RunFailed { run_idx } => {
+                            s.status = "Run ${run_idx} failed"
+                        }
+                        .Summary { entry } => {
+                            s.summary_line = pulserate.bench.format_summary(entry)
+                            let was_cancelled = entry.cancelled
+                            let med = entry.median_predicted_tok_s
+                            let _wrote: bool = try { pulserate.bench.append_history(entry.clone())?; true } catch { std.sys.IoError { .. } => false }
+                            s.history.push(entry)
+                            s.live_tok_s = med
+                            s.status = if was_cancelled { "Cancelled (partial run saved)" } else { "Done" }
+                            s.busy = false
+                            s.run_active = false
+                        }
+                        .Cancelled => {
+                            s.status = "Cancelled"
+                            s.busy = false
+                            s.run_active = false
+                        }
+                        .FailedAll => {
+                            s.status = "Run failed — check server response"
+                            s.busy = false
+                            s.run_active = false
+                        }
+                    }
+                } else {
+                    break
+                }
+            }
+            let norm: f32 = if s.busy || s.charging {
+                std.num.min<f64>(std.num.max<f64>(s.live_tok_s / 400.0, 0.0), 1.0).to_f32()
+            } else if s.samples.len() == 0 {
+                0.0
+            } else {
+                (s.samples.get_cloned(s.samples.len() - 1) ?? 0.0) * 0.92
+            }
+            s.samples.push(norm)
+            if s.samples.len() > 300 {
+                let _old = s.samples.remove_copy(0) ?? 0.0
+            }
+            if s.flash > 0.0 {
+                s.flash *= 0.75
+                if s.flash < 0.02 {
+                    s.flash = 0.0
+                }
+            }
+            if s.beat_anchor_ns == 0 {
+                s.beat_anchor_ns = now_ns
+            }
+            let dt: f64 = if now_ns > s.beat_anchor_ns {
+                std.num.min<f64>((now_ns - s.beat_anchor_ns).to_f64() / 1000000000.0, 0.25)
+            } else {
+                0.0
+            }
+            let active = s.charging || s.run_active
+            let charge_now: f32 = if s.charging { s.charge } else { 0.0 }
+            let target: f64 = if active { beat_hz(s.live_tok_s, charge_now) } else { 0.0 }
+            if dt > 0.0 {
+                // Ramp up briskly on a run; when idle, bleed the rate slowly to zero.
+                let k = if active { std.num.min<f64>(dt * 5.0, 1.0) } else { std.num.min<f64>(dt * 2.2, 1.0) }
+                s.beat_rate += (target - s.beat_rate) * k
+                if !active && s.beat_rate < 0.008 {
+                    s.beat_rate = 0.0
+                    s.beat_phase = 0.0
+                }
+                if s.beat_rate > 0.0 {
+                    let prev = s.beat_phase
+                    let total = prev + s.beat_rate * dt
+                    // Beep on the QRS peak (phase 0.5), the same instant the R wave
+                    // reaches the right edge of the trace and the heart peaks.
+                    if s.sound && active && std.f64.floor(total - 0.5) > std.f64.floor(prev - 0.5) {
+                        let _b = WinBeep.tone(900u32, 45u32)
+                    }
+                    s.beat_phase = total - std.f64.floor(total)
+                }
+            }
+            s.beat_anchor_ns = now_ns
+            if s.busy {
+                cmds.after(std.time.millis(50), .Poll)
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), WinBeep } {
+        let ctl = std.sync.Channel.unbounded<pulserate.bench.Control>()
+        let ev = std.sync.Channel.unbounded<pulserate.bench.BenchEvent>()
+        let ctl_sink = ctl.sink()
+        let ev_sink = ev.sink()
+        let flag = std.sync.Shared.new_atomic<u64>(0)
+        let ui_flag = flag.share()
+        let hist = pulserate.bench.load_history()
+        let (mw, mh, hw, hh) = pulserate.bench.load_window_sizes()
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        let code = scope {
+            let worker = fork {
+                pulserate.bench.session(ctl, ev_sink, flag.share())
+            }
+            let wn0 = std.time.wall_ns()
+            let now0: u64 = if wn0 > 0 { (wn0 / 1000000000).to_u64() } else { 0 }
+            let tz0: i64 = try { std.sys.Clock.zone_offset(std.sys.Clock.wall())? } catch { std.sys.IoError { .. } => -18000 }
+            let state = AppState { history: move hist, main_w: mw, main_h: mh, hist_w: hw, hist_h: hh, now_unix: now0, tz_offset: tz0, beat_anchor_ns: std.perf.now_ns(), status: "Detecting...", busy: true }
+            let _sent0 = ctl_sink.try_send(move pulserate.bench.Control.Detect { base: "http://127.0.0.1:9931" })
+            let more = r.next(mut state, shell, draw_win, { mut s, move msg, mut cmds => apply_msg(mut s, move msg, mut cmds, ev, ctl_sink, ui_flag) })
+            while more {
+                more = r.next(mut state, shell, draw_win, { mut s, move msg, mut cmds => apply_msg(mut s, move msg, mut cmds, ev, ctl_sink, ui_flag) })
+            }
+            pulserate.bench.flag_set(flag, 1)
+            std.sync.Sink.release(move ctl_sink)
+            let _joined = std.tasks.Task.join_ok<()>(move worker)
+            0u8
+        }
+        std.sync.Sink.release(move ev_sink)
+        std.sync.Channel.release(move ev)
+        std.sync.Shared.release_atomic(move ui_flag)
+        std.sync.Channel.release(move ctl)
+        std.sync.Shared.release_atomic(move flag)
+        code
+    }
+}
