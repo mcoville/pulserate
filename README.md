@@ -85,9 +85,23 @@ blood test   # 10 unit tests (quant detection, EST/calendar helpers, medians, ex
 blood check; blood lint
 ```
 
-A prebuilt `pulserate-ui.exe` is attached to each GitHub Release — no toolchain needed to try it.
-Build outputs (`*.exe`) are gitignored and not committed; CI runs the same check/lint/test/build
-steps on Windows (`.github/workflows/build.yml`).
+To build the Windows installer (NSIS 3.x required — `winget install NSIS.NSIS`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\installer\build-installer.ps1
+```
+
+This builds `pulserate-ui.exe` (if needed) and `dist\PulseRate-Setup-<version>.exe`. The installer
+is per-user (no admin prompt): it installs to `%LOCALAPPDATA%\Programs\PulseRate`, adds Start
+Menu shortcuts + an optional desktop shortcut, registers Add/Remove Programs, and ships an
+uninstaller that leaves your run history/exports in `%LOCALAPPDATA%\PulseRate` untouched.
+The app icon and PE version info (`0.1.0`) are embedded in `pulserate-ui.exe` via
+`package.blood`'s `windows` block.
+
+A prebuilt `pulserate-ui.exe` and `PulseRate-Setup-<version>.exe` are attached to each GitHub
+Release — no toolchain needed to try it. Build outputs (`*.exe`, `dist/`) are gitignored and not
+committed; CI runs the same check/lint/test/build steps and uploads both artifacts on Windows
+(`.github/workflows/build.yml`).
 
 ## How it's built (in Blood)
 
@@ -99,7 +113,8 @@ steps on Windows (`.github/workflows/build.yml`).
 - **Files:** `main.blood` (shell, charge/Code-Blue logic, message handling, calendar state),
   `painters.blood` (canvas ECG/icons/buttons, tooltip chips, beat-rate mapping),
   `history.blood` (table window + date picker), `bench.blood` (detection, streaming
-  measurement, demo session, history store, exports, calendar helpers).
+  measurement, demo session, history store, exports, calendar helpers), `installer/` (NSIS
+  script, branding assets, `build-installer.ps1`).
 - **ECG:** two half-canvases (256-stroke canvas budget), 10 s trace window, clamped
   beat-rate mapping (see above).
 - **Safety net:** Blood's compile-time ownership + capability system — the session thread gets

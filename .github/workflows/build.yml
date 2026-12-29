@@ -23,3 +23,18 @@ jobs:
           blood lint
           blood test
           blood build pulserate.main -o pulserate-ui.exe
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco install nsis --no-progress -y
+          echo "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
+      - name: Build installer
+        shell: pwsh
+        run: pwsh -ExecutionPolicy Bypass -File installer\build-installer.ps1 -SkipAppBuild
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pulserate-windows-x64
+          path: |
+            pulserate-ui.exe
+            dist/PulseRate-Setup-*.exe

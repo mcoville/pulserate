@@ -24,3 +24,6 @@ Desktop.ini
 
 # Logs / local scratch
 *.log
+
+# Installer output
+dist/

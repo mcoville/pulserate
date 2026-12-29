@@ -8,6 +8,13 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     ffi: .Some { value: Ffi { symbols: ["Beep"] } }
+    windows: Windows {
+        icon: "installer/assets/pulserate.ico"
+        product: "PulseRate"
+        description: "PulseRate - local LLM token-speed monitor"
+        company: "Mike Coville"
+        copyright: "MIT License - Copyright (c) 2026 Mike Coville"
+    }
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

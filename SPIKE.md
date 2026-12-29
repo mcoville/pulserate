@@ -681,3 +681,28 @@ space so they line up more clearly with the beeps.
 - Verified idle -> demo run -> idle: peaks resume, decay smoothly to flatline
   after the run, no beep/glow while idle. History restored after E2E.
   Gates: test 10, check, lint 0.
+
+## Step 30 — NSIS installer + git repo prep (2026-12-29)
+
+- Repo initialized (`main`, origin `https://github.com/mcoville/pulserate.git`):
+  removed stale root screenshots (`monitor-live.png`, `history-table.png`) and the
+  built exe, expanded `.gitignore` (`*.exe`, build/deps, `dist/`, editor/OS noise).
+- App branding: generated `installer/assets/pulserate.ico` (multi-size ECG/heart
+  monitor icon), `welcome.bmp` + `header.bmp` MUI2 bitmaps; added `package.blood`
+  `windows: Windows { icon, product, description, company, copyright }` so PE
+  VERSIONINFO + icon embed in `pulserate-ui.exe` (verified via Get-Item VersionInfo).
+- `installer/pulserate.nsi` (NSIS 3.x, Unicode, MUI2): per-user install to
+  `%LOCALAPPDATA%\Programs\PulseRate`, no admin; Welcome/License/Components/
+  Directory/InstFiles/Finish pages; installs exe, LICENSE, README, ico, uninstaller;
+  Start Menu folder + optional desktop shortcut; HKCU App Paths + Add/Remove Programs
+  entry (DisplayIcon/Version/Publisher/EstimatedSize/QuietUninstallString); uninstaller
+  removes app/shortcuts/registry but preserves `%LOCALAPPDATA%\PulseRate` user data.
+- `installer/build-installer.ps1`: reads version from package.blood, optionally runs
+  `blood build`, locates `makensis` (PATH, Program Files, `-NsisDir`), writes
+  `dist\PulseRate-Setup-<ver>.exe`. CI (`.github/workflows/build.yml`) installs NSIS
+  via choco, builds the installer and uploads both exe artifacts.
+- Built with portable NSIS 3.11 (not installed on dev machine): 1.63 MB installer.
+  Verified silent install to temp dir (`/S /D=...`): files, version resource,
+  registry keys, Start Menu + desktop shortcuts created; then silent uninstall removed
+  all of them and the temp dir, registry key gone. README/AGENTS updated; NSIS path
+  quirks + silent-test notes logged in AGENTS.

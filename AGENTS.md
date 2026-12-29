@@ -3,7 +3,7 @@
 PulseRate is a Windows desktop LLM token-speed benchmark written in **Blood** (`pulserate`
 package), styled as a medical monitor. This file is the operating manual for humans and AI
 agents working on the code. User-facing features are documented in `README.md`; the
-chronological build log with rationale is `SPIKE.md` (Steps 1–29).
+chronological build log with rationale is `SPIKE.md` (Steps 1–30).
 
 ## Toolchain (pinned — do not drift)
 
@@ -23,6 +23,7 @@ blood build pulserate.bench.main -o bench.exe    # headless CLI bench (same benc
 blood test                                        # 10 unit tests, inline in bench.blood
 blood check
 blood lint                                        # allowances in blood-lint.json — keep 0 findings
+powershell -ExecutionPolicy Bypass -File .\installer\build-installer.ps1  # NSIS installer -> dist\
 ```
 
 - First-time setup: `powershell -ExecutionPolicy Bypass -File .\setup.ps1`
@@ -41,8 +42,11 @@ blood lint                                        # allowances in blood-lint.jso
 | `package.blood` / `package.lock` | Package `pulserate`, entry `pulserate.main`, deps (`ui`, `ui.app`, `http`), FFI grant for `Beep` (heartbeat tone) |
 | `blood-lint.json` | Lint allowances (`swappable_str_params`, `bool_param_flag`) — keep `blood lint` at 0 findings |
 | `setup.ps1` | One-shot Windows setup: pinned Blood 0.0.26 + portable LLVM 23.1.7, then builds |
-| `.github/workflows/build.yml` | CI: check, lint, test, build on windows-latest |
-| `SPIKE.md` | Chronological log (Steps 1–29) — read relevant steps before changing measurement/GUI behaviour |
+| `installer/pulserate.nsi` | NSIS per-user installer script (MUI2 pages, Start Menu/desktop shortcuts, HKCU uninstall entry, uninstaller) |
+| `installer/build-installer.ps1` | Builds the app (unless `-SkipAppBuild`) + installer; reads version from `package.blood`, writes `dist\PulseRate-Setup-<ver>.exe`; finds `makensis` or takes `-NsisDir` |
+| `installer/assets/` | `pulserate.ico` (app + setup + shortcuts icon), `welcome.bmp`, `header.bmp` NSIS branding |
+| `.github/workflows/build.yml` | CI: check, lint, test, build, NSIS installer build, artifact upload on windows-latest |
+| `SPIKE.md` | Chronological log (Steps 1–30) — read relevant steps before changing measurement/GUI behaviour |
 | `README.md` / `LICENSE` | User-facing docs + MIT license |
 | `docs/` | README screenshots + `hero.gif` |
 
@@ -114,15 +118,26 @@ blood lint                                        # allowances in blood-lint.jso
 - `blood test` runs inline `test "..." {}` blocks in `bench.blood` (services in tests are
   limited — `provide` inside tests is unsupported; keep tests pure or refactor helpers to be
   service-free, e.g. `parse_history_text`).
+- **NSIS installer:** NSIS resolves `File`/`!include`/icon paths relative to the **script**
+  directory (`installer/`), so the script uses `..\pulserate-ui.exe` and `assets\...`; run
+  `installer/build-installer.ps1` from the repo root (it handles paths + version from
+  `package.blood`). `makensis` is not preinstalled on this machine — portable NSIS 3.11 was
+  used via `-NsisDir`; `winget install NSIS.NSIS` or CI's `choco install nsis` also works.
+  Test the installer silently with `Start-Process` (not git-bash args — MSYS mangles `/S`,
+  `/D=`): `/S /D=<tempdir>`, verify files/registry/shortcuts, then run `uninstall.exe /S`.
+  Installer/uninstaller leave `%LOCALAPPDATA%\PulseRate` user data intact.
 - Keep `blood lint` at **0 findings** (`blood-lint.json` allowances: `swappable_str_params`,
   `bool_param_flag` — add new allowances only with a comment-worthy reason).
 
 ## Release
 
 1. `blood build pulserate.main -o pulserate-ui.exe` (+ test/check/lint green).
-2. Attach `pulserate-ui.exe` to the GitHub Release (repo `.gitignore`s `*.exe`).
-3. Refresh `docs/` screenshots + `hero.gif` (ffmpeg) if the UI changed (current docs
+2. Build the installer: `powershell -ExecutionPolicy Bypass -File .\installer\build-installer.ps1 -SkipAppBuild`
+   → `dist\PulseRate-Setup-<version>.exe` (version from `package.blood`).
+3. Attach `pulserate-ui.exe` and `PulseRate-Setup-<version>.exe` to the GitHub Release
+   (repo `.gitignore`s `*.exe` and `dist/`).
+4. Refresh `docs/` screenshots + `hero.gif` (ffmpeg) if the UI changed (current docs
    predate the Step 26–29 heartbeat/ECG changes).
-4. Commit with a clean tree — build artifacts (`*.exe`) are gitignored.
+5. Commit with a clean tree — build artifacts (`*.exe`, `dist/`) are gitignored.
 
 License: MIT, © 2026 Mike Coville (see `LICENSE`).
